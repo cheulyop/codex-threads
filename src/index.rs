@@ -11,13 +11,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
-const SCHEMA_VERSION: &str = "2";
+const SCHEMA_VERSION: &str = "3";
 const SYNC_BATCH_SIZE: usize = 100;
 
 #[derive(Debug, Serialize)]
 pub struct SyncSummary {
     pub discovered_files: usize,
     pub updated_files: usize,
+    pub skipped_files: usize,
     pub removed_files: usize,
     pub project_count: usize,
     pub thread_count: usize,
@@ -113,6 +114,7 @@ pub struct StatsRecord {
     pub index_path: String,
     pub last_sync_at: Option<String>,
     pub source_file_count: i64,
+    pub skipped_file_count: i64,
     pub project_count: i64,
     pub thread_count: i64,
     pub message_count: i64,
@@ -156,6 +158,7 @@ pub struct DoctorIndexState {
     pub schema_current: Option<bool>,
     pub last_sync_at: Option<String>,
     pub source_file_count: Option<i64>,
+    pub skipped_file_count: Option<i64>,
     pub project_count: Option<i64>,
     pub thread_count: Option<i64>,
     pub message_count: Option<i64>,
@@ -199,6 +202,13 @@ struct FileState {
     thread_id: String,
     size: i64,
     mtime_ns: i64,
+}
+
+#[derive(Debug)]
+struct SkippedFileRecord {
+    path: String,
+    thread_id: String,
+    reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -852,6 +862,7 @@ pub fn doctor(paths: &ResolvedPaths) -> Result<DoctorRecord, AppError> {
             schema_current: None,
             last_sync_at: None,
             source_file_count: None,
+            skipped_file_count: None,
             project_count: None,
             thread_count: None,
             message_count: None,
@@ -867,7 +878,8 @@ pub fn doctor(paths: &ResolvedPaths) -> Result<DoctorRecord, AppError> {
                 if schema_current == Some(false) {
                     issues.push("derived index schema is stale and should be rebuilt".to_string());
                 }
-                let source_file_count = scalar_count(&conn, "files")?;
+                let source_file_count = count_source_files(&conn)?;
+                let skipped_file_count = scalar_count(&conn, "skipped_files")?;
                 let project_count = scalar_count(&conn, "projects")?;
                 let thread_count = scalar_count(&conn, "threads")?;
                 let message_count = scalar_count(&conn, "messages")?;
@@ -878,6 +890,7 @@ pub fn doctor(paths: &ResolvedPaths) -> Result<DoctorRecord, AppError> {
                     schema_current,
                     last_sync_at,
                     source_file_count: Some(source_file_count),
+                    skipped_file_count: Some(skipped_file_count),
                     project_count: Some(project_count),
                     thread_count: Some(thread_count),
                     message_count: Some(message_count),
@@ -893,6 +906,7 @@ pub fn doctor(paths: &ResolvedPaths) -> Result<DoctorRecord, AppError> {
                     schema_current: None,
                     last_sync_at: None,
                     source_file_count: None,
+                    skipped_file_count: None,
                     project_count: None,
                     thread_count: None,
                     message_count: None,
@@ -941,6 +955,22 @@ pub fn doctor(paths: &ResolvedPaths) -> Result<DoctorRecord, AppError> {
             _ => {}
         }
     }
+    if index.skipped_file_count.unwrap_or(0) > 0 {
+        issues.push(format!(
+            "{} malformed or unsupported archive files were skipped",
+            index.skipped_file_count.unwrap_or(0)
+        ));
+        if let Ok(conn) = open_connection(paths, false) {
+            if let Ok(skipped) = load_skipped_files(&conn) {
+                if let Some(first) = skipped.first() {
+                    issues.push(format!(
+                        "first skipped file: {} [thread {}] ({})",
+                        first.path, first.thread_id, first.reason
+                    ));
+                }
+            }
+        }
+    }
 
     Ok(DoctorRecord {
         codex_home: paths.codex_home.to_string(),
@@ -976,9 +1006,8 @@ pub fn stats(paths: &ResolvedPaths) -> Result<(StatsRecord, bool), AppError> {
         )
         .optional()
         .map_err(sqlite_err)?;
-    let source_file_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))
-        .map_err(sqlite_err)?;
+    let source_file_count = count_source_files(&conn)?;
+    let skipped_file_count = scalar_count(&conn, "skipped_files")?;
     let project_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM projects", [], |row| row.get(0))
         .map_err(sqlite_err)?;
@@ -997,6 +1026,7 @@ pub fn stats(paths: &ResolvedPaths) -> Result<(StatsRecord, bool), AppError> {
             index_path: paths.index_path.to_string(),
             last_sync_at,
             source_file_count,
+            skipped_file_count,
             project_count,
             thread_count,
             message_count,
@@ -1118,12 +1148,18 @@ fn sync_with_inventory(
         if batch.is_empty() {
             continue;
         }
-        let last_path = batch.last().map(|item| item.path.to_string());
         let transaction = conn.transaction().map_err(sqlite_err)?;
+        let mut last_path = None;
         for item in batch {
             delete_thread_records(&transaction, &item.thread_id)?;
-            let parsed = parse_thread(item, inventory.titles.get(&item.thread_id))?;
-            insert_parsed_thread(&transaction, item, &parsed)?;
+            last_path = Some(item.path.to_string());
+            match parse_thread(item, inventory.titles.get(&item.thread_id)) {
+                Ok(parsed) => insert_parsed_thread(&transaction, item, &parsed)?,
+                Err(error) if matches!(error.code(), ErrorCode::SyncFailed) => {
+                    insert_skipped_file(&transaction, item, &error.to_string())?;
+                }
+                Err(error) => return Err(error),
+            }
         }
         transaction.commit().map_err(sqlite_err)?;
         progress.processed_updated_files += batch.len();
@@ -1141,6 +1177,7 @@ fn sync_with_inventory(
     clear_sync_progress(&transaction)?;
     transaction.commit().map_err(sqlite_err)?;
 
+    let skipped_files = scalar_count(&conn, "skipped_files")? as usize;
     let project_count = conn
         .query_row("SELECT COUNT(*) FROM projects", [], |row| row.get(0))
         .map_err(sqlite_err)?;
@@ -1157,6 +1194,7 @@ fn sync_with_inventory(
     Ok(SyncSummary {
         discovered_files: inventory.files.len(),
         updated_files: updated.len(),
+        skipped_files,
         removed_files: removed.len(),
         project_count,
         thread_count,
@@ -1223,6 +1261,14 @@ fn init_schema(conn: &Connection) -> Result<(), AppError> {
             archived INTEGER NOT NULL,
             size INTEGER NOT NULL,
             mtime_ns INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS skipped_files (
+            path TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            archived INTEGER NOT NULL,
+            size INTEGER NOT NULL,
+            mtime_ns INTEGER NOT NULL,
+            reason TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS projects (
             project_slug TEXT PRIMARY KEY,
@@ -1293,6 +1339,7 @@ fn reset_schema(conn: &Connection) -> Result<(), AppError> {
         "
         DROP TABLE IF EXISTS state;
         DROP TABLE IF EXISTS files;
+        DROP TABLE IF EXISTS skipped_files;
         DROP TABLE IF EXISTS projects;
         DROP TABLE IF EXISTS threads;
         DROP TABLE IF EXISTS messages;
@@ -1306,7 +1353,11 @@ fn reset_schema(conn: &Connection) -> Result<(), AppError> {
 
 fn load_file_state(conn: &Connection) -> Result<BTreeMap<String, FileState>, AppError> {
     let mut stmt = conn
-        .prepare("SELECT path, thread_id, size, mtime_ns FROM files")
+        .prepare(
+            "SELECT path, thread_id, size, mtime_ns FROM files
+             UNION ALL
+             SELECT path, thread_id, size, mtime_ns FROM skipped_files",
+        )
         .map_err(sqlite_err)?;
     let rows = stmt
         .query_map([], |row| {
@@ -1325,6 +1376,26 @@ fn load_file_state(conn: &Connection) -> Result<BTreeMap<String, FileState>, App
         .collect())
 }
 
+fn load_skipped_files(conn: &Connection) -> Result<Vec<SkippedFileRecord>, AppError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT path, thread_id, reason
+             FROM skipped_files
+             ORDER BY path",
+        )
+        .map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(SkippedFileRecord {
+                path: row.get(0)?,
+                thread_id: row.get(1)?,
+                reason: row.get(2)?,
+            })
+        })
+        .map_err(sqlite_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
+}
+
 fn delete_file_records(tx: &Transaction<'_>, path: &str) -> Result<(), AppError> {
     let thread_id: Option<String> = tx
         .query_row(
@@ -1338,6 +1409,8 @@ fn delete_file_records(tx: &Transaction<'_>, path: &str) -> Result<(), AppError>
         delete_thread_records(tx, &thread_id)?;
     }
     tx.execute("DELETE FROM files WHERE path = ?1", [path])
+        .map_err(sqlite_err)?;
+    tx.execute("DELETE FROM skipped_files WHERE path = ?1", [path])
         .map_err(sqlite_err)?;
     Ok(())
 }
@@ -1355,6 +1428,11 @@ fn delete_thread_records(tx: &Transaction<'_>, thread_id: &str) -> Result<(), Ap
         .map_err(sqlite_err)?;
     tx.execute("DELETE FROM files WHERE thread_id = ?1", [thread_id])
         .map_err(sqlite_err)?;
+    tx.execute(
+        "DELETE FROM skipped_files WHERE thread_id = ?1",
+        [thread_id],
+    )
+    .map_err(sqlite_err)?;
     Ok(())
 }
 
@@ -1409,6 +1487,27 @@ fn insert_parsed_thread(
     .map_err(sqlite_err)?;
     insert_messages(tx, &parsed.messages)?;
     insert_events(tx, &parsed.events)?;
+    Ok(())
+}
+
+fn insert_skipped_file(
+    tx: &Transaction<'_>,
+    file: &crate::archive::DiscoveredFile,
+    reason: &str,
+) -> Result<(), AppError> {
+    tx.execute(
+        "INSERT INTO skipped_files(path, thread_id, archived, size, mtime_ns, reason)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            file.path.as_str(),
+            file.thread_id,
+            bool_to_i64(file.archived),
+            file.size,
+            file.mtime_ns,
+            reason
+        ],
+    )
+    .map_err(sqlite_err)?;
     Ok(())
 }
 
@@ -1908,6 +2007,10 @@ fn scalar_count(conn: &Connection, table: &str) -> Result<i64, AppError> {
     let sql = format!("SELECT COUNT(*) FROM {table}");
     conn.query_row(&sql, [], |row| row.get(0))
         .map_err(sqlite_err)
+}
+
+fn count_source_files(conn: &Connection) -> Result<i64, AppError> {
+    Ok(scalar_count(conn, "files")? + scalar_count(conn, "skipped_files")?)
 }
 
 fn state_value(conn: &Connection, key: &str) -> Result<Option<String>, AppError> {

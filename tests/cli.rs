@@ -125,6 +125,7 @@ fn sync_indexes_fixture_archives() {
     assert_eq!(status, 0);
     assert_eq!(json["ok"], true);
     assert_eq!(json["data"]["discovered_files"], 4);
+    assert_eq!(json["data"]["skipped_files"], 0);
     assert_eq!(json["data"]["project_count"], 3);
     assert_eq!(json["data"]["thread_count"], 4);
     assert_eq!(json["data"]["message_count"], 9);
@@ -581,6 +582,8 @@ fn index_stats_and_debug_paths_are_available() {
     let (stats_status, stats_json, _stderr) = run_json(&temp, &["--json", "index", "stats"]);
     assert_eq!(stats_status, 0);
     assert_eq!(stats_json["meta"]["auto_sync_performed"], false);
+    assert_eq!(stats_json["data"]["source_file_count"], 4);
+    assert_eq!(stats_json["data"]["skipped_file_count"], 0);
     assert_eq!(stats_json["data"]["project_count"], 3);
     assert_eq!(stats_json["data"]["thread_count"], 4);
 
@@ -591,7 +594,7 @@ fn index_stats_and_debug_paths_are_available() {
 }
 
 #[test]
-fn malformed_jsonl_returns_sync_failed() {
+fn malformed_jsonl_is_skipped_and_sync_still_succeeds() {
     let temp = copied_fixture_home();
     let broken = temp
         .path()
@@ -603,8 +606,23 @@ fn malformed_jsonl_returns_sync_failed() {
     .expect("write broken fixture");
 
     let (status, json, _stderr) = run_json(&temp, &["--json", "sync", "--rebuild"]);
-    assert_eq!(status, 7);
-    assert_eq!(json["error"]["code"], "sync_failed");
+    assert_eq!(status, 0);
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["data"]["discovered_files"], 5);
+    assert_eq!(json["data"]["skipped_files"], 1);
+    assert_eq!(json["data"]["thread_count"], 4);
+
+    let (doctor_status, doctor_json, _stderr) = run_json(&temp, &["--json", "doctor"]);
+    assert_eq!(doctor_status, 0);
+    assert_eq!(doctor_json["data"]["index"]["source_file_count"], 5);
+    assert_eq!(doctor_json["data"]["index"]["skipped_file_count"], 1);
+    assert!(
+        doctor_json["data"]["issues"]
+            .as_array()
+            .expect("issues array")
+            .iter()
+            .any(|issue| issue.as_str().unwrap_or("").contains("skipped"))
+    );
 }
 
 #[test]
@@ -913,6 +931,7 @@ fn doctor_reports_archive_health_before_and_after_sync() {
     assert_eq!(json["data"]["index"]["openable"], true);
     assert_eq!(json["data"]["index"]["schema_current"], true);
     assert_eq!(json["data"]["index"]["source_file_count"], 4);
+    assert_eq!(json["data"]["index"]["skipped_file_count"], 0);
     assert_eq!(json["data"]["index"]["thread_count"], 4);
     assert_eq!(json["data"]["sync"]["required"], false);
 }
