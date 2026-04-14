@@ -95,6 +95,7 @@ codex-threads --json debug paths
 - `projects recent` gives a short "what happened most recently in this project?" view without needing to remember the `threads list --project ... --order desc` shape
 - `messages context` lets you take a discovered `message_id` and fetch just the neighboring messages around it
 - `doctor` is intentionally read-only: it reports archive discovery, index state, and whether a sync is needed without mutating the derived index
+- `doctor` also exposes live `sync.progress` when a long-running rebuild is in flight, so you can poll one command instead of guessing whether the indexer is still moving
 
 ## Output Contract
 

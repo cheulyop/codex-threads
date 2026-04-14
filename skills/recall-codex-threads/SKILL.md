@@ -196,6 +196,9 @@ codex-threads --json index stats
 codex-threads --json debug paths
 ```
 
+When a large rebuild is running, poll `doctor` again; it now exposes
+`data.sync.progress` with phase, processed work items, and percent complete.
+
 ## Composing with jq
 
 Search hits return small records — pipe through `jq` to grab just what you need:

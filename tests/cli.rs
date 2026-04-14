@@ -918,6 +918,33 @@ fn doctor_reports_archive_health_before_and_after_sync() {
 }
 
 #[test]
+fn doctor_surfaces_sync_progress_state() {
+    let temp = copied_fixture_home();
+    let _ = run_json(&temp, &["--json", "sync"]);
+
+    let index_path = temp.path().join("codex-threads/index.sqlite");
+    let conn = Connection::open(index_path).expect("open sqlite");
+    conn.execute(
+        "INSERT INTO state(key, value) VALUES('sync_progress', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [r#"{"status":"in_progress","phase":"indexing","started_at":"2026-04-11T10:00:00Z","updated_at":"2026-04-11T10:05:00Z","rebuilt":true,"discovered_files":4,"removed_files":0,"updated_files":4,"processed_removed_files":0,"processed_updated_files":2,"current_path":"/workspace/codex-threads/session.jsonl","last_error":null}"#],
+    )
+    .expect("insert sync progress");
+
+    let (status, json, _stderr) = run_json(&temp, &["--json", "doctor"]);
+    assert_eq!(status, 0);
+    assert_eq!(json["data"]["sync"]["required"], true);
+    assert_eq!(json["data"]["sync"]["progress"]["status"], "in_progress");
+    assert_eq!(json["data"]["sync"]["progress"]["phase"], "indexing");
+    assert_eq!(json["data"]["sync"]["progress"]["updated_files"], 4);
+    assert_eq!(
+        json["data"]["sync"]["progress"]["processed_updated_files"],
+        2
+    );
+    assert_eq!(json["data"]["sync"]["progress"]["percent_complete"], 50.0);
+}
+
+#[test]
 fn projects_recent_returns_latest_threads_for_one_project() {
     let temp = copied_fixture_home();
     add_same_project_ordering_threads(&temp);

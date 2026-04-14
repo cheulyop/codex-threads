@@ -5,13 +5,14 @@ use crate::error::{AppError, ErrorCode, internal, io_error};
 use crate::paths::ResolvedPaths;
 use camino::Utf8PathBuf;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
 const SCHEMA_VERSION: &str = "2";
+const SYNC_BATCH_SIZE: usize = 100;
 
 #[derive(Debug, Serialize)]
 pub struct SyncSummary {
@@ -167,6 +168,29 @@ pub struct DoctorIndexState {
 pub struct DoctorSyncState {
     pub required: Option<bool>,
     pub auto_sync_on_reads: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<DoctorSyncProgress>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DoctorSyncProgress {
+    pub status: String,
+    pub phase: String,
+    pub started_at: String,
+    pub updated_at: String,
+    pub rebuilt: bool,
+    pub discovered_files: usize,
+    pub removed_files: usize,
+    pub updated_files: usize,
+    pub processed_removed_files: usize,
+    pub processed_updated_files: usize,
+    pub completed_work_items: usize,
+    pub total_work_items: usize,
+    pub percent_complete: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -177,10 +201,108 @@ struct FileState {
     mtime_ns: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SyncProgressState {
+    status: String,
+    phase: String,
+    started_at: String,
+    updated_at: String,
+    rebuilt: bool,
+    discovered_files: usize,
+    removed_files: usize,
+    updated_files: usize,
+    processed_removed_files: usize,
+    processed_updated_files: usize,
+    current_path: Option<String>,
+    last_error: Option<String>,
+}
+
+impl SyncProgressState {
+    fn new(
+        discovered_files: usize,
+        removed_files: usize,
+        updated_files: usize,
+        rebuilt: bool,
+    ) -> Self {
+        let now = crate::envelope::now_rfc3339();
+        Self {
+            status: "in_progress".to_string(),
+            phase: "planning".to_string(),
+            started_at: now.clone(),
+            updated_at: now,
+            rebuilt,
+            discovered_files,
+            removed_files,
+            updated_files,
+            processed_removed_files: 0,
+            processed_updated_files: 0,
+            current_path: None,
+            last_error: None,
+        }
+    }
+
+    fn completed_work_items(&self) -> usize {
+        self.processed_removed_files + self.processed_updated_files
+    }
+
+    fn total_work_items(&self) -> usize {
+        self.removed_files + self.updated_files
+    }
+
+    fn percent_complete(&self) -> f64 {
+        let total = self.total_work_items();
+        if total == 0 {
+            100.0
+        } else {
+            (self.completed_work_items() as f64 / total as f64) * 100.0
+        }
+    }
+
+    fn checkpoint(&mut self, phase: &str, current_path: Option<String>) {
+        self.phase = phase.to_string();
+        self.current_path = current_path;
+        self.updated_at = crate::envelope::now_rfc3339();
+        self.last_error = None;
+    }
+
+    fn mark_failed(&mut self, error: &AppError) {
+        self.status = "failed".to_string();
+        self.phase = "failed".to_string();
+        self.updated_at = crate::envelope::now_rfc3339();
+        self.last_error = Some(error.to_string());
+    }
+
+    fn to_doctor_view(&self) -> DoctorSyncProgress {
+        DoctorSyncProgress {
+            status: self.status.clone(),
+            phase: self.phase.clone(),
+            started_at: self.started_at.clone(),
+            updated_at: self.updated_at.clone(),
+            rebuilt: self.rebuilt,
+            discovered_files: self.discovered_files,
+            removed_files: self.removed_files,
+            updated_files: self.updated_files,
+            processed_removed_files: self.processed_removed_files,
+            processed_updated_files: self.processed_updated_files,
+            completed_work_items: self.completed_work_items(),
+            total_work_items: self.total_work_items(),
+            percent_complete: self.percent_complete(),
+            current_path: self.current_path.clone(),
+            last_error: self.last_error.clone(),
+        }
+    }
+}
+
 pub fn sync(paths: &ResolvedPaths, rebuild: bool) -> Result<SyncSummary, AppError> {
     let inventory = discover_archives(paths)?;
     let rebuild = rebuild || schema_requires_rebuild(paths)?;
-    sync_with_inventory(paths, inventory, rebuild)
+    match sync_with_inventory(paths, inventory, rebuild) {
+        Ok(summary) => Ok(summary),
+        Err(error) => {
+            let _ = mark_sync_failed(paths, &error);
+            Err(error)
+        }
+    }
 }
 
 pub fn ensure_fresh(paths: &ResolvedPaths) -> Result<bool, AppError> {
@@ -707,6 +829,21 @@ pub fn doctor(paths: &ResolvedPaths) -> Result<DoctorRecord, AppError> {
         }
     };
 
+    let sync_progress = if index_exists {
+        match open_connection(paths, false) {
+            Ok(conn) => match load_sync_progress(&conn) {
+                Ok(progress) => progress.map(|value| value.to_doctor_view()),
+                Err(error) => {
+                    issues.push(error.to_string());
+                    None
+                }
+            },
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
     let index = if !index_exists {
         issues.push("derived index does not exist yet".to_string());
         DoctorIndexState {
@@ -789,6 +926,21 @@ pub fn doctor(paths: &ResolvedPaths) -> Result<DoctorRecord, AppError> {
     if !sessions_root_exists && !archived_root_exists {
         issues.push("no Codex archive roots were found".to_string());
     }
+    if let Some(progress) = &sync_progress {
+        match progress.status.as_str() {
+            "in_progress" => issues.push(format!(
+                "sync is in progress: {:.1}% complete",
+                progress.percent_complete
+            )),
+            "failed" => issues.push(
+                progress
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "previous sync attempt failed".to_string()),
+            ),
+            _ => {}
+        }
+    }
 
     Ok(DoctorRecord {
         codex_home: paths.codex_home.to_string(),
@@ -807,6 +959,7 @@ pub fn doctor(paths: &ResolvedPaths) -> Result<DoctorRecord, AppError> {
         sync: DoctorSyncState {
             required: sync_required,
             auto_sync_on_reads: true,
+            progress: sync_progress,
         },
         issues,
     })
@@ -861,6 +1014,9 @@ fn needs_sync(paths: &ResolvedPaths, inventory: &ArchiveInventory) -> Result<boo
     }
 
     let conn = open_connection(paths, false)?;
+    if load_sync_progress(&conn)?.is_some() {
+        return Ok(true);
+    }
     let db_files = load_file_state(&conn)?;
     if db_files.len() != inventory.files.len() {
         return Ok(true);
@@ -940,18 +1096,49 @@ fn sync_with_inventory(
         }
     }
 
+    let mut progress =
+        SyncProgressState::new(inventory.files.len(), removed.len(), updated.len(), rebuild);
+    write_sync_progress(&conn, &progress)?;
+
+    for batch in removed.chunks(SYNC_BATCH_SIZE) {
+        if batch.is_empty() {
+            continue;
+        }
+        let transaction = conn.transaction().map_err(sqlite_err)?;
+        for path in batch {
+            delete_file_records(&transaction, path)?;
+        }
+        transaction.commit().map_err(sqlite_err)?;
+        progress.processed_removed_files += batch.len();
+        progress.checkpoint("removing", batch.last().cloned());
+        write_sync_progress(&conn, &progress)?;
+    }
+
+    for batch in updated.chunks(SYNC_BATCH_SIZE) {
+        if batch.is_empty() {
+            continue;
+        }
+        let last_path = batch.last().map(|item| item.path.to_string());
+        let transaction = conn.transaction().map_err(sqlite_err)?;
+        for item in batch {
+            delete_thread_records(&transaction, &item.thread_id)?;
+            let parsed = parse_thread(item, inventory.titles.get(&item.thread_id))?;
+            insert_parsed_thread(&transaction, item, &parsed)?;
+        }
+        transaction.commit().map_err(sqlite_err)?;
+        progress.processed_updated_files += batch.len();
+        progress.checkpoint("indexing", last_path);
+        write_sync_progress(&conn, &progress)?;
+    }
+
+    progress.checkpoint("finalizing", None);
+    write_sync_progress(&conn, &progress)?;
+
     let transaction = conn.transaction().map_err(sqlite_err)?;
-    for path in &removed {
-        delete_file_records(&transaction, path)?;
-    }
-    for item in &updated {
-        delete_thread_records(&transaction, &item.thread_id)?;
-        let parsed = parse_thread(item, inventory.titles.get(&item.thread_id))?;
-        insert_parsed_thread(&transaction, item, &parsed)?;
-    }
     apply_title_updates(&transaction, &inventory.titles)?;
     refresh_projects(&transaction)?;
     update_state(&transaction, &inventory)?;
+    clear_sync_progress(&transaction)?;
     transaction.commit().map_err(sqlite_err)?;
 
     let project_count = conn
@@ -1350,6 +1537,46 @@ fn update_state(tx: &Transaction<'_>, inventory: &ArchiveInventory) -> Result<()
         [SCHEMA_VERSION],
     )
     .map_err(sqlite_err)?;
+    Ok(())
+}
+
+fn write_sync_progress(conn: &Connection, progress: &SyncProgressState) -> Result<(), AppError> {
+    let value = serde_json::to_string(progress)
+        .map_err(|error| internal(format!("failed to serialize sync progress: {error}")))?;
+    conn.execute(
+        "INSERT INTO state(key, value) VALUES('sync_progress', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [value],
+    )
+    .map_err(sqlite_err)?;
+    Ok(())
+}
+
+fn clear_sync_progress(tx: &Transaction<'_>) -> Result<(), AppError> {
+    tx.execute("DELETE FROM state WHERE key = 'sync_progress'", [])
+        .map_err(sqlite_err)?;
+    Ok(())
+}
+
+fn load_sync_progress(conn: &Connection) -> Result<Option<SyncProgressState>, AppError> {
+    let value: Option<String> = state_value(conn, "sync_progress")?;
+    match value {
+        Some(value) => serde_json::from_str(&value)
+            .map(Some)
+            .map_err(|error| internal(format!("failed to parse sync progress state: {error}"))),
+        None => Ok(None),
+    }
+}
+
+fn mark_sync_failed(paths: &ResolvedPaths, error: &AppError) -> Result<(), AppError> {
+    if !paths.index_path.exists() {
+        return Ok(());
+    }
+    let conn = open_connection(paths, false)?;
+    if let Some(mut progress) = load_sync_progress(&conn)? {
+        progress.mark_failed(error);
+        write_sync_progress(&conn, &progress)?;
+    }
     Ok(())
 }
 
