@@ -13,7 +13,7 @@ use std::fmt;
     version,
     about = "Query local Codex conversation archives with stable JSON.",
     long_about = "Query, search, resolve, and read local Codex thread archives with deterministic JSON, predictable errors, and agent-friendly subcommands.",
-    after_help = "Examples:\n  codex-threads --json sync\n  codex-threads --json projects list\n  codex-threads --json threads list --project /Users/me/Projects/sweatshop --order asc --limit 1\n  codex-threads --json threads search \"build a CLI\" --limit 20\n  codex-threads --json threads search \"refactor index\" --project /Users/me/Projects/sweatshop\n  codex-threads --json threads resolve \"tweet idea\"\n  codex-threads --json threads read <thread-id>\n  codex-threads --json messages list --project /Users/me/Projects/sweatshop --role user --order asc --limit 1\n  codex-threads --json messages search \"archive format\" --project /Users/me/Projects/sweatshop\n  codex-threads --json events read <thread-id> --limit 50"
+    after_help = "Examples:\n  codex-threads --json sync\n  codex-threads --json doctor\n  codex-threads --json projects list\n  codex-threads --json projects recent --project /Users/me/Projects/sweatshop --limit 5\n  codex-threads --json threads list --project /Users/me/Projects/sweatshop --order asc --limit 1\n  codex-threads --json threads search \"build a CLI\" --limit 20\n  codex-threads --json threads search \"refactor index\" --project /Users/me/Projects/sweatshop\n  codex-threads --json threads resolve \"tweet idea\"\n  codex-threads --json threads read <thread-id>\n  codex-threads --json messages list --project /Users/me/Projects/sweatshop --role user --order asc --limit 1\n  codex-threads --json messages search \"archive format\" --project /Users/me/Projects/sweatshop\n  codex-threads --json messages context <message-id> --before 2 --after 2\n  codex-threads --json events read <thread-id> --limit 50"
 )]
 pub struct Cli {
     #[arg(long, global = true, action = ArgAction::SetTrue, help = "Emit machine-readable JSON to stdout")]
@@ -27,6 +27,8 @@ pub struct Cli {
 enum Command {
     #[command(about = "Refresh the local derived index from Codex archives")]
     Sync(SyncArgs),
+    #[command(about = "Inspect archive discovery, index health, and sync readiness")]
+    Doctor,
     #[command(subcommand)]
     #[command(about = "List indexed projects")]
     Projects(ProjectCommand),
@@ -51,6 +53,8 @@ enum Command {
 enum ProjectCommand {
     #[command(about = "List indexed projects, most recently active first")]
     List(ListProjectsArgs),
+    #[command(about = "Show the most recent top-level threads for one project")]
+    Recent(ProjectRecentArgs),
 }
 
 #[derive(Debug, Args)]
@@ -79,6 +83,8 @@ enum MessageCommand {
     Search(MessageSearchArgs),
     #[command(about = "Read one exact message by stable message id")]
     Read(ReadMessageArgs),
+    #[command(about = "Read neighboring messages around one exact message id")]
+    Context(MessageContextArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -105,6 +111,22 @@ struct ListProjectsArgs {
         long,
         default_value_t = 50,
         help = "Maximum number of projects to return"
+    )]
+    limit: usize,
+}
+
+#[derive(Debug, Args)]
+struct ProjectRecentArgs {
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        help = "Project slug, full cwd, or unique substring"
+    )]
+    project: String,
+    #[arg(
+        long,
+        default_value_t = 5,
+        help = "Maximum number of recent threads to return"
     )]
     limit: usize,
 }
@@ -242,6 +264,24 @@ struct ReadMessageArgs {
 }
 
 #[derive(Debug, Args)]
+struct MessageContextArgs {
+    #[arg(help = "Stable message id")]
+    message_id: String,
+    #[arg(
+        long,
+        default_value_t = 2,
+        help = "Messages to include before the anchor"
+    )]
+    before: usize,
+    #[arg(
+        long,
+        default_value_t = 2,
+        help = "Messages to include after the anchor"
+    )]
+    after: usize,
+}
+
+#[derive(Debug, Args)]
 struct ReadEventsArgs {
     #[arg(help = "Stable thread id")]
     thread_id: String,
@@ -286,6 +326,16 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
                 Err(error) => Err((command.to_string(), error, None)),
             }
         }
+        Command::Doctor => {
+            let command = "doctor";
+            match index::doctor(paths) {
+                Ok(report) => {
+                    emit_success(command, cli.json, report, None);
+                    Ok(0)
+                }
+                Err(error) => Err((command.to_string(), error, None)),
+            }
+        }
         Command::Projects(command) => match command {
             ProjectCommand::List(args) => {
                 let command = "projects list";
@@ -295,6 +345,25 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
                             command,
                             cli.json,
                             json!({ "items": items, "limit": args.limit }),
+                            Some(auto_sync),
+                        );
+                        Ok(0)
+                    }
+                    Err(error) => Err((command.to_string(), error, None)),
+                }
+            }
+            ProjectCommand::Recent(args) => {
+                let command = "projects recent";
+                match index::recent_threads_by_project(paths, &args.project, args.limit) {
+                    Ok((project, items, auto_sync)) => {
+                        emit_success(
+                            command,
+                            cli.json,
+                            json!({
+                                "project": project,
+                                "items": items,
+                                "limit": args.limit,
+                            }),
                             Some(auto_sync),
                         );
                         Ok(0)
@@ -447,6 +516,28 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
                     Err(error) => Err((command.to_string(), error, None)),
                 }
             }
+            MessageCommand::Context(args) => {
+                let command = "messages context";
+                match index::message_context(paths, &args.message_id, args.before, args.after) {
+                    Ok((context, auto_sync)) => {
+                        emit_success(
+                            command,
+                            cli.json,
+                            json!({
+                                "thread": context.thread,
+                                "anchor": context.anchor,
+                                "before": context.before,
+                                "after": context.after,
+                                "requested_before": args.before,
+                                "requested_after": args.after,
+                            }),
+                            Some(auto_sync),
+                        );
+                        Ok(0)
+                    }
+                    Err(error) => Err((command.to_string(), error, None)),
+                }
+            }
         },
         Command::Events(command) => match command {
             EventCommand::Read(args) => {
@@ -513,13 +604,14 @@ fn emit_success<T: Serialize>(command: &str, json_mode: bool, data: T, auto_sync
 
 fn emit_text_success<T: Serialize>(command: &str, data: T) {
     match command {
-        "sync" | "index stats" | "debug paths" | "threads read" | "messages read" => {
+        "sync" | "doctor" | "index stats" | "debug paths" | "threads read" | "messages read" => {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&data).expect("text serialization must succeed")
             );
         }
-        "threads list" | "threads search" | "messages list" | "messages search" | "events read" => {
+        "projects list" | "projects recent" | "threads list" | "threads search"
+        | "messages list" | "messages search" | "messages context" | "events read" => {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&data).expect("text serialization must succeed")

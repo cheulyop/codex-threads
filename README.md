@@ -13,6 +13,8 @@ It is designed for repeated agent use against local `~/.codex` data, not as a ho
 - Indexes local Codex archives from `~/.codex/sessions/**` and `~/.codex/archived_sessions/**`
 - Derives a project dimension from in-band `cwd` metadata instead of archive layout
 - Exposes normalized `projects`, `threads`, `messages`, and `events` reads
+- Adds a `doctor` check for archive discovery, index health, and sync readiness
+- Adds project-scoped "recent threads" and message-context reads for faster recall
 - Supports exact reads by stable ids after discovery/search
 - Keeps machine-readable output stable with `--json`
 
@@ -63,7 +65,9 @@ either without the other.
 
 ```bash
 codex-threads --json sync
+codex-threads --json doctor
 codex-threads --json projects list
+codex-threads --json projects recent --project /Users/me/Projects/sweatshop --limit 5
 codex-threads --json threads list --project /Users/me/Projects/sweatshop --order asc --limit 1
 codex-threads --json threads search "build a CLI" --limit 20
 codex-threads --json threads search "refactor index" --project /Users/me/Projects/sweatshop
@@ -72,6 +76,7 @@ codex-threads --json threads read <thread-id>
 codex-threads --json messages list --project /Users/me/Projects/sweatshop --role user --order asc --limit 1
 codex-threads --json messages search "archive format" --project /Users/me/Projects/sweatshop --limit 20
 codex-threads --json messages read <message-id>
+codex-threads --json messages context <message-id> --before 2 --after 2
 codex-threads --json events read <thread-id> --limit 50
 codex-threads --json index stats
 codex-threads --json debug paths
@@ -87,6 +92,9 @@ codex-threads --json debug paths
 - Derived `project_slug` values use a collision-free escaped encoding of `cwd`, so `--project` is usually easiest to use with the full workspace path shown in `projects list`
 - `threads search` and `messages search` accept `--project`, which matches exact project slug, exact `cwd`, or a unique substring of either
 - `threads list` and `messages list` provide chronological ordering with `--order asc|desc`; `messages list` also supports `--role user|assistant` for questions like "what was my first message in this project?"
+- `projects recent` gives a short "what happened most recently in this project?" view without needing to remember the `threads list --project ... --order desc` shape
+- `messages context` lets you take a discovered `message_id` and fetch just the neighboring messages around it
+- `doctor` is intentionally read-only: it reports archive discovery, index state, and whether a sync is needed without mutating the derived index
 
 ## Output Contract
 

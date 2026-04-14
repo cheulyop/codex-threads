@@ -12,6 +12,7 @@ const SUBAGENT_THREAD: &str = "33333333-3333-4333-8333-333333333333";
 const THREAD_EARLY: &str = "12121212-1212-4121-8121-121212121212";
 const THREAD_LATE: &str = "13131313-1313-4131-8131-131313131313";
 const THREAD_UNTIMESTAMPED: &str = "14141414-1414-4141-8141-141414141414";
+const THREAD_CONTEXT: &str = "15151515-1515-4151-8151-151515151515";
 
 const PROJECT_CODEX_CWD: &str = "/workspace/codex-threads";
 const PROJECT_ARCHIVE_CWD: &str = "/workspace/archive";
@@ -102,6 +103,18 @@ fn add_same_project_untimestamped_thread(temp: &TempDir) {
         temp,
         "sessions/2026/04/11/rollout-2026-04-11T13-30-00-14141414-1414-4141-8141-141414141414.jsonl",
         "{\"type\":\"session_meta\",\"payload\":{\"id\":\"14141414-1414-4141-8141-141414141414\",\"cwd\":\"/workspace/codex-threads\",\"cli_version\":\"0.120.0\",\"source\":\"cli\"}}\n{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"turn-untimed\",\"cwd\":\"/workspace/codex-threads\",\"model\":\"gpt-5.4\",\"summary\":\"untimestamped\"}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"turn_id\":\"turn-untimed\",\"message\":\"untimestamped project question from the codex workspace\",\"images\":[],\"local_images\":[],\"text_elements\":[]}}\n{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Untimestamped reply for the codex workspace.\"}]}}\n",
+    );
+}
+
+fn add_context_thread(temp: &TempDir) {
+    write_session(
+        temp,
+        "sessions/2026/04/11/rollout-2026-04-11T14-00-00-15151515-1515-4151-8151-151515151515.jsonl",
+        "{\"timestamp\":\"2026-04-11T14:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"15151515-1515-4151-8151-151515151515\",\"timestamp\":\"2026-04-11T14:00:00Z\",\"cwd\":\"/workspace/codex-threads\",\"cli_version\":\"0.120.0\",\"source\":\"cli\"}}\n{\"timestamp\":\"2026-04-11T14:00:01Z\",\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"turn-context-1\",\"cwd\":\"/workspace/codex-threads\",\"model\":\"gpt-5.4\",\"summary\":\"context turn one\"}}\n{\"timestamp\":\"2026-04-11T14:00:02Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"turn_id\":\"turn-context-1\",\"message\":\"first context question\",\"images\":[],\"local_images\":[],\"text_elements\":[]}}\n{\"timestamp\":\"2026-04-11T14:00:03Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"first context answer\"}]}}\n{\"timestamp\":\"2026-04-11T14:00:04Z\",\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"turn-context-2\",\"cwd\":\"/workspace/codex-threads\",\"model\":\"gpt-5.4\",\"summary\":\"context turn two\"}}\n{\"timestamp\":\"2026-04-11T14:00:05Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"turn_id\":\"turn-context-2\",\"message\":\"second context question\",\"images\":[],\"local_images\":[],\"text_elements\":[]}}\n{\"timestamp\":\"2026-04-11T14:00:06Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"second context answer\"}]}}\n",
+    );
+    append_session_index(
+        temp,
+        "{\"id\":\"15151515-1515-4151-8151-151515151515\",\"thread_name\":\"Context window thread\",\"updated_at\":\"2026-04-11T14:00:07Z\"}",
     );
 }
 
@@ -878,4 +891,99 @@ fn search_uses_existing_index_when_auto_sync_writer_is_locked() {
     assert_eq!(items[0]["thread_id"], THREAD_ONE);
 
     conn.execute_batch("ROLLBACK;").expect("unlock sqlite");
+}
+
+#[test]
+fn doctor_reports_archive_health_before_and_after_sync() {
+    let temp = copied_fixture_home();
+
+    let (status, json, _stderr) = run_json(&temp, &["--json", "doctor"]);
+    assert_eq!(status, 0);
+    assert_eq!(json["data"]["sessions_root_exists"], true);
+    assert_eq!(json["data"]["archived_root_exists"], true);
+    assert_eq!(json["data"]["index_exists"], false);
+    assert_eq!(json["data"]["archive"]["ok"], true);
+    assert_eq!(json["data"]["archive"]["discovered_files"], 4);
+    assert_eq!(json["data"]["sync"]["required"], true);
+
+    let _ = run_json(&temp, &["--json", "sync"]);
+    let (status, json, _stderr) = run_json(&temp, &["--json", "doctor"]);
+    assert_eq!(status, 0);
+    assert_eq!(json["data"]["index_exists"], true);
+    assert_eq!(json["data"]["index"]["openable"], true);
+    assert_eq!(json["data"]["index"]["schema_current"], true);
+    assert_eq!(json["data"]["index"]["source_file_count"], 4);
+    assert_eq!(json["data"]["index"]["thread_count"], 4);
+    assert_eq!(json["data"]["sync"]["required"], false);
+}
+
+#[test]
+fn projects_recent_returns_latest_threads_for_one_project() {
+    let temp = copied_fixture_home();
+    add_same_project_ordering_threads(&temp);
+    add_same_project_untimestamped_thread(&temp);
+    let _ = run_json(&temp, &["--json", "sync"]);
+
+    let (status, json, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "projects",
+            "recent",
+            "--project",
+            PROJECT_CODEX_CWD,
+            "--limit",
+            "4",
+        ],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(json["data"]["project"]["project_slug"], PROJECT_CODEX_SLUG);
+    assert_eq!(json["data"]["project"]["project_cwd"], PROJECT_CODEX_CWD);
+    let items = json["data"]["items"].as_array().expect("items array");
+    let thread_ids = items
+        .iter()
+        .map(|item| item["thread_id"].as_str().expect("thread id"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        thread_ids,
+        vec![THREAD_LATE, THREAD_ONE, THREAD_EARLY, THREAD_UNTIMESTAMPED]
+    );
+}
+
+#[test]
+fn messages_context_returns_anchor_with_neighbors() {
+    let temp = copied_fixture_home();
+    add_context_thread(&temp);
+    let _ = run_json(&temp, &["--json", "sync"]);
+
+    let (status, json, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "messages",
+            "context",
+            &format!("{THREAD_CONTEXT}:m:2"),
+            "--before",
+            "1",
+            "--after",
+            "2",
+        ],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(json["data"]["thread"]["thread_id"], THREAD_CONTEXT);
+    assert_eq!(
+        json["data"]["anchor"]["message_id"],
+        format!("{THREAD_CONTEXT}:m:2")
+    );
+    assert_eq!(json["data"]["anchor"]["text"], "first context answer");
+    let before = json["data"]["before"].as_array().expect("before array");
+    let after = json["data"]["after"].as_array().expect("after array");
+    assert_eq!(before.len(), 1);
+    assert_eq!(after.len(), 2);
+    assert_eq!(before[0]["message_id"], format!("{THREAD_CONTEXT}:m:1"));
+    assert_eq!(before[0]["text"], "first context question");
+    assert_eq!(after[0]["message_id"], format!("{THREAD_CONTEXT}:m:3"));
+    assert_eq!(after[0]["text"], "second context question");
+    assert_eq!(after[1]["message_id"], format!("{THREAD_CONTEXT}:m:4"));
+    assert_eq!(after[1]["text"], "second context answer");
 }

@@ -100,6 +100,14 @@ pub struct ProjectRecord {
 }
 
 #[derive(Debug, Serialize)]
+pub struct MessageContextRecord {
+    pub thread: ThreadRecord,
+    pub anchor: MessageRecord,
+    pub before: Vec<MessageRecord>,
+    pub after: Vec<MessageRecord>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct StatsRecord {
     pub index_path: String,
     pub last_sync_at: Option<String>,
@@ -110,6 +118,55 @@ pub struct StatsRecord {
     pub event_count: i64,
     pub sessions_root: String,
     pub archived_root: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DoctorRecord {
+    pub codex_home: String,
+    pub sessions_root: String,
+    pub archived_root: String,
+    pub session_index_path: String,
+    pub index_dir: String,
+    pub index_path: String,
+    pub sessions_root_exists: bool,
+    pub archived_root_exists: bool,
+    pub session_index_exists: bool,
+    pub index_dir_exists: bool,
+    pub index_exists: bool,
+    pub archive: DoctorArchiveState,
+    pub index: DoctorIndexState,
+    pub sync: DoctorSyncState,
+    pub issues: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DoctorArchiveState {
+    pub ok: bool,
+    pub discovered_files: Option<usize>,
+    pub session_index_mtime_ns: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<Value>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DoctorIndexState {
+    pub openable: bool,
+    pub schema_version: Option<String>,
+    pub schema_current: Option<bool>,
+    pub last_sync_at: Option<String>,
+    pub source_file_count: Option<i64>,
+    pub project_count: Option<i64>,
+    pub thread_count: Option<i64>,
+    pub message_count: Option<i64>,
+    pub event_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<Value>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DoctorSyncState {
+    pub required: Option<bool>,
+    pub auto_sync_on_reads: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +224,43 @@ pub fn list_projects(
         .map_err(sqlite_err)?;
     let items = rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?;
     Ok((items, auto_sync))
+}
+
+pub fn recent_threads_by_project(
+    paths: &ResolvedPaths,
+    project: &str,
+    limit: usize,
+) -> Result<(ProjectRecord, Vec<ThreadRecord>, bool), AppError> {
+    let auto_sync = ensure_fresh(paths)?;
+    let conn = open_connection(paths, false)?;
+    let resolved_project = resolve_project_filter(&conn, Some(project))?
+        .ok_or_else(|| internal("project filter unexpectedly resolved to none"))?;
+    let project_record = read_project_from_conn(&conn, &resolved_project)?.ok_or_else(|| {
+        AppError::with_details(
+            ErrorCode::NotFound,
+            format!("project '{resolved_project}' was not found"),
+            serde_json::json!({ "project": resolved_project }),
+        )
+    })?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT thread_id, project_slug, project_cwd, title, updated_at, started_at,
+                    source_kind, cwd, cli_version, has_subagents, message_count, event_count,
+                    archived, default_scope, path
+             FROM threads
+             WHERE default_scope = 1 AND project_slug = ?1
+             ORDER BY CASE WHEN COALESCE(updated_at, started_at) IS NULL THEN 1 ELSE 0 END ASC,
+                      COALESCE(updated_at, started_at, '') DESC,
+                      thread_id ASC
+             LIMIT ?2",
+        )
+        .map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map(params![resolved_project, limit as i64], thread_record_row)
+        .map_err(sqlite_err)?;
+    let items = rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?;
+    Ok((project_record, items, auto_sync))
 }
 
 pub fn list_threads(
@@ -484,6 +578,48 @@ pub fn read_message(
     Ok((record, auto_sync))
 }
 
+pub fn message_context(
+    paths: &ResolvedPaths,
+    message_id: &str,
+    before: usize,
+    after: usize,
+) -> Result<(MessageContextRecord, bool), AppError> {
+    let auto_sync = ensure_fresh(paths)?;
+    let conn = open_connection(paths, false)?;
+    let anchor = read_message_with_ordinal(&conn, message_id)?.ok_or_else(|| {
+        AppError::with_details(
+            ErrorCode::NotFound,
+            format!("message '{message_id}' was not found"),
+            serde_json::json!({ "message_id": message_id }),
+        )
+    })?;
+    let thread = read_thread_from_conn(&conn, &anchor.record.thread_id)?
+        .ok_or_else(|| internal("message context anchor thread disappeared from index"))?;
+
+    let before_items = read_context_window(
+        &conn,
+        &anchor.record.thread_id,
+        anchor.ordinal.saturating_sub(before as i64),
+        anchor.ordinal - 1,
+    )?;
+    let after_items = read_context_window(
+        &conn,
+        &anchor.record.thread_id,
+        anchor.ordinal + 1,
+        anchor.ordinal + after as i64,
+    )?;
+
+    Ok((
+        MessageContextRecord {
+            thread,
+            anchor: anchor.record,
+            before: before_items,
+            after: after_items,
+        },
+        auto_sync,
+    ))
+}
+
 pub fn read_events(
     paths: &ResolvedPaths,
     thread_id: &str,
@@ -541,6 +677,139 @@ pub fn read_events(
         });
     }
     Ok((records, auto_sync))
+}
+
+pub fn doctor(paths: &ResolvedPaths) -> Result<DoctorRecord, AppError> {
+    let sessions_root_exists = paths.sessions_root.exists();
+    let archived_root_exists = paths.archived_root.exists();
+    let session_index_exists = paths.session_index_path.exists();
+    let index_dir_exists = paths.index_dir.exists();
+    let index_exists = paths.index_path.exists();
+
+    let mut issues = Vec::new();
+
+    let archive_result = discover_archives(paths);
+    let archive = match &archive_result {
+        Ok(inventory) => DoctorArchiveState {
+            ok: true,
+            discovered_files: Some(inventory.files.len()),
+            session_index_mtime_ns: inventory.session_index_mtime_ns,
+            error: None,
+        },
+        Err(error) => {
+            issues.push(error.to_string());
+            DoctorArchiveState {
+                ok: false,
+                discovered_files: None,
+                session_index_mtime_ns: None,
+                error: Some(error_value(error)),
+            }
+        }
+    };
+
+    let index = if !index_exists {
+        issues.push("derived index does not exist yet".to_string());
+        DoctorIndexState {
+            openable: false,
+            schema_version: None,
+            schema_current: None,
+            last_sync_at: None,
+            source_file_count: None,
+            project_count: None,
+            thread_count: None,
+            message_count: None,
+            event_count: None,
+            error: None,
+        }
+    } else {
+        match open_connection(paths, false) {
+            Ok(conn) => {
+                let schema_version = state_value(&conn, "schema_version")?;
+                let last_sync_at = state_value(&conn, "last_sync_at")?;
+                let schema_current = Some(!index_schema_mismatch(&conn)?);
+                if schema_current == Some(false) {
+                    issues.push("derived index schema is stale and should be rebuilt".to_string());
+                }
+                let source_file_count = scalar_count(&conn, "files")?;
+                let project_count = scalar_count(&conn, "projects")?;
+                let thread_count = scalar_count(&conn, "threads")?;
+                let message_count = scalar_count(&conn, "messages")?;
+                let event_count = scalar_count(&conn, "events")?;
+                DoctorIndexState {
+                    openable: true,
+                    schema_version,
+                    schema_current,
+                    last_sync_at,
+                    source_file_count: Some(source_file_count),
+                    project_count: Some(project_count),
+                    thread_count: Some(thread_count),
+                    message_count: Some(message_count),
+                    event_count: Some(event_count),
+                    error: None,
+                }
+            }
+            Err(error) => {
+                issues.push(error.to_string());
+                DoctorIndexState {
+                    openable: false,
+                    schema_version: None,
+                    schema_current: None,
+                    last_sync_at: None,
+                    source_file_count: None,
+                    project_count: None,
+                    thread_count: None,
+                    message_count: None,
+                    event_count: None,
+                    error: Some(error_value(&error)),
+                }
+            }
+        }
+    };
+
+    let sync_required = if index_exists {
+        match &archive_result {
+            Ok(inventory) => match needs_sync(paths, inventory) {
+                Ok(value) => {
+                    if value {
+                        issues.push("derived index is stale and a sync is required".to_string());
+                    }
+                    Some(value)
+                }
+                Err(error) => {
+                    issues.push(error.to_string());
+                    None
+                }
+            },
+            Err(_) => None,
+        }
+    } else {
+        Some(true)
+    };
+
+    if !sessions_root_exists && !archived_root_exists {
+        issues.push("no Codex archive roots were found".to_string());
+    }
+
+    Ok(DoctorRecord {
+        codex_home: paths.codex_home.to_string(),
+        sessions_root: paths.sessions_root.to_string(),
+        archived_root: paths.archived_root.to_string(),
+        session_index_path: paths.session_index_path.to_string(),
+        index_dir: paths.index_dir.to_string(),
+        index_path: paths.index_path.to_string(),
+        sessions_root_exists,
+        archived_root_exists,
+        session_index_exists,
+        index_dir_exists,
+        index_exists,
+        archive,
+        index,
+        sync: DoctorSyncState {
+            required: sync_required,
+            auto_sync_on_reads: true,
+        },
+        issues,
+    })
 }
 
 pub fn stats(paths: &ResolvedPaths) -> Result<(StatsRecord, bool), AppError> {
@@ -1172,6 +1441,12 @@ fn thread_search_hit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSear
     })
 }
 
+#[derive(Debug)]
+struct MessageRecordWithOrdinal {
+    ordinal: i64,
+    record: MessageRecord,
+}
+
 fn thread_record_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadRecord> {
     Ok(ThreadRecord {
         thread_id: row.get(0)?,
@@ -1206,6 +1481,25 @@ fn message_record_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRecord
     })
 }
 
+fn message_record_with_ordinal_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<MessageRecordWithOrdinal> {
+    Ok(MessageRecordWithOrdinal {
+        ordinal: row.get(0)?,
+        record: MessageRecord {
+            message_id: row.get(1)?,
+            thread_id: row.get(2)?,
+            project_slug: row.get(3)?,
+            turn_id: row.get(4)?,
+            role: row.get(5)?,
+            kind: row.get(6)?,
+            timestamp: row.get(7)?,
+            text: row.get(8)?,
+            snippet: row.get(9)?,
+        },
+    })
+}
+
 fn read_thread_from_conn(
     conn: &Connection,
     thread_id: &str,
@@ -1221,6 +1515,78 @@ fn read_thread_from_conn(
     stmt.query_row([thread_id], thread_record_row)
         .optional()
         .map_err(sqlite_err)
+}
+
+fn read_project_from_conn(
+    conn: &Connection,
+    project_slug: &str,
+) -> Result<Option<ProjectRecord>, AppError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT project_slug, project_cwd, thread_count, last_seen_at
+             FROM projects
+             WHERE project_slug = ?1",
+        )
+        .map_err(sqlite_err)?;
+    stmt.query_row([project_slug], |row| {
+        Ok(ProjectRecord {
+            project_slug: row.get(0)?,
+            project_cwd: row.get(1)?,
+            thread_count: row.get(2)?,
+            last_seen_at: row.get(3)?,
+        })
+    })
+    .optional()
+    .map_err(sqlite_err)
+}
+
+fn read_message_with_ordinal(
+    conn: &Connection,
+    message_id: &str,
+) -> Result<Option<MessageRecordWithOrdinal>, AppError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.ordinal, m.message_id, m.thread_id, t.project_slug, m.turn_id, m.role,
+                    m.kind, m.timestamp, m.text, m.snippet
+             FROM messages m
+             JOIN threads t ON t.thread_id = m.thread_id
+             WHERE m.message_id = ?1 AND t.default_scope = 1",
+        )
+        .map_err(sqlite_err)?;
+    stmt.query_row([message_id], message_record_with_ordinal_row)
+        .optional()
+        .map_err(sqlite_err)
+}
+
+fn read_context_window(
+    conn: &Connection,
+    thread_id: &str,
+    start_ordinal: i64,
+    end_ordinal: i64,
+) -> Result<Vec<MessageRecord>, AppError> {
+    if start_ordinal > end_ordinal {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.message_id, m.thread_id, t.project_slug, m.turn_id, m.role, m.kind,
+                    m.timestamp, m.text, m.snippet
+             FROM messages m
+             JOIN threads t ON t.thread_id = m.thread_id
+             WHERE m.thread_id = ?1
+               AND t.default_scope = 1
+               AND m.ordinal >= ?2
+               AND m.ordinal <= ?3
+             ORDER BY m.ordinal ASC",
+        )
+        .map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map(
+            params![thread_id, start_ordinal, end_ordinal],
+            message_record_row,
+        )
+        .map_err(sqlite_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
 }
 
 fn resolve_project_filter(
@@ -1309,6 +1675,29 @@ fn sqlite_err(error: rusqlite::Error) -> AppError {
         format!("sqlite error: {error}"),
         serde_json::json!({ "sqlite_error": error.to_string() }),
     )
+}
+
+fn scalar_count(conn: &Connection, table: &str) -> Result<i64, AppError> {
+    let sql = format!("SELECT COUNT(*) FROM {table}");
+    conn.query_row(&sql, [], |row| row.get(0))
+        .map_err(sqlite_err)
+}
+
+fn state_value(conn: &Connection, key: &str) -> Result<Option<String>, AppError> {
+    conn.query_row("SELECT value FROM state WHERE key = ?1", [key], |row| {
+        row.get(0)
+    })
+    .optional()
+    .map_err(sqlite_err)
+}
+
+fn error_value(error: &AppError) -> Value {
+    serde_json::to_value(error.body()).unwrap_or_else(|_| {
+        serde_json::json!({
+            "code": error.code().as_str(),
+            "message": error.to_string(),
+        })
+    })
 }
 
 fn bool_to_i64(value: bool) -> i64 {

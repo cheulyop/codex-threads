@@ -26,6 +26,8 @@ without loading raw transcripts into context.
 - Before resuming work on a topic, to recover context from a prior Codex session
 - To quote a specific past message by exact id
 - To inspect the full event stream of one past thread
+- To inspect whether the local archive roots and derived index are healthy before a recall task
+- To pull the most recent threads from one derived project or fetch just the neighboring messages around a hit
 
 ## Core conventions
 
@@ -66,9 +68,10 @@ Usage: codex-threads [OPTIONS] <COMMAND>
 
 Commands:
   sync      Refresh the local derived index from Codex archives
+  doctor    Inspect archive discovery, index health, and sync readiness
   projects  List indexed projects
   threads   List, search, resolve, and read normalized threads
-  messages  List, search, and read normalized messages
+  messages  List, search, read, and contextualize normalized messages
   events    Read normalized event streams for a thread
   index     Inspect index statistics
   debug     Show resolved archive and index paths
@@ -86,7 +89,9 @@ Options:
 
 Examples:
   codex-threads --json sync
+  codex-threads --json doctor
   codex-threads --json projects list
+  codex-threads --json projects recent --project /Users/me/Projects/sweatshop --limit 5
   codex-threads --json threads list --project /Users/me/Projects/sweatshop --order asc --limit 1
   codex-threads --json threads search "build a CLI" --limit 20
   codex-threads --json threads search "refactor index" --project /Users/me/Projects/sweatshop
@@ -94,6 +99,7 @@ Examples:
   codex-threads --json threads read <thread-id>
   codex-threads --json messages list --project /Users/me/Projects/sweatshop --role user --order asc --limit 1
   codex-threads --json messages search "archive format" --project /Users/me/Projects/sweatshop
+  codex-threads --json messages context <message-id> --before 2 --after 2
   codex-threads --json events read <thread-id> --limit 50
 ```
 
@@ -101,7 +107,9 @@ Shorthand of the most useful invocations:
 
 ```text
 codex-threads --json sync [--rebuild]
+codex-threads --json doctor
 codex-threads --json projects list [--limit 50]
+codex-threads --json projects recent --project <slug-or-cwd> [--limit 5]
 codex-threads --json threads list [--project <slug-or-cwd>] [--order asc|desc] [--limit 20]
 codex-threads --json threads search <query> [--project <slug-or-cwd>] [--limit 20]
 codex-threads --json threads resolve <query>
@@ -109,6 +117,7 @@ codex-threads --json threads read <thread-id>
 codex-threads --json messages list [--project <slug-or-cwd>] [--role user|assistant] [--order asc|desc] [--limit 20]
 codex-threads --json messages search <query> [--project <slug-or-cwd>] [--limit 20]
 codex-threads --json messages read <message-id>
+codex-threads --json messages context <message-id> [--before 2] [--after 2]
 codex-threads --json events read <thread-id> [--limit 50]
 codex-threads --json index stats
 codex-threads --json debug paths
@@ -127,6 +136,12 @@ List recent projects, then narrow a search to one workspace:
 ```bash
 codex-threads --json projects list
 codex-threads --json threads search "retry policy" --project /Users/me/Projects/sweatshop
+```
+
+Ask "what happened most recently in this project?" without remembering thread ordering flags:
+
+```bash
+codex-threads --json projects recent --project /Users/me/Projects/sweatshop --limit 5
 ```
 
 Find the first user message in one derived project:
@@ -161,6 +176,12 @@ codex-threads --json messages search "retry policy" --limit 5
 codex-threads --json messages read 8069f1c6-8305-4f3d-bc31-6ec5230f8921:m:42
 ```
 
+After finding a message hit, pull just the nearby messages:
+
+```bash
+codex-threads --json messages context 8069f1c6-8305-4f3d-bc31-6ec5230f8921:m:42 --before 2 --after 2
+```
+
 Walk the raw event stream for one thread (full record payloads, byte-accurate):
 
 ```bash
@@ -170,6 +191,7 @@ codex-threads --json events read 8069f1c6-8305-4f3d-bc31-6ec5230f8921 --limit 50
 Inspect index health and source paths:
 
 ```bash
+codex-threads --json doctor
 codex-threads --json index stats
 codex-threads --json debug paths
 ```
