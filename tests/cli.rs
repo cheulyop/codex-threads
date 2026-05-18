@@ -1033,3 +1033,256 @@ fn messages_context_returns_anchor_with_neighbors() {
     assert_eq!(after[1]["message_id"], format!("{THREAD_CONTEXT}:m:4"));
     assert_eq!(after[1]["text"], "second context answer");
 }
+
+#[test]
+fn thread_and_message_references_accept_codex_uris_and_rollout_paths() {
+    let temp = copied_fixture_home();
+    add_context_thread(&temp);
+    let _ = run_json(&temp, &["--json", "sync"]);
+
+    let thread_uri = format!("codex://threads/{THREAD_ONE}");
+    let (status, json, _stderr) = run_json(&temp, &["--json", "threads", "read", &thread_uri]);
+    assert_eq!(status, 0);
+    assert_eq!(json["data"]["thread"]["thread_id"], THREAD_ONE);
+
+    let rollout_path = format!("/tmp/rollout-2026-04-11T10-00-00-{THREAD_ONE}.jsonl");
+    let (status, json, _stderr) = run_json(
+        &temp,
+        &["--json", "events", "read", &rollout_path, "--limit", "1"],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(json["data"]["items"][0]["thread_id"], THREAD_ONE);
+
+    let message_uri = format!("codex://threads/{THREAD_CONTEXT}:m:2");
+    let (status, json, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "messages",
+            "context",
+            &message_uri,
+            "--before",
+            "1",
+            "--after",
+            "1",
+        ],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(
+        json["data"]["anchor"]["message_id"],
+        format!("{THREAD_CONTEXT}:m:2")
+    );
+}
+
+#[test]
+fn messages_list_can_filter_by_exact_thread() {
+    let temp = copied_fixture_home();
+    add_context_thread(&temp);
+    let _ = run_json(&temp, &["--json", "sync"]);
+
+    let thread_uri = format!("codex://threads/{THREAD_CONTEXT}");
+    let (status, json, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "messages",
+            "list",
+            "--thread",
+            &thread_uri,
+            "--order",
+            "asc",
+            "--limit",
+            "10",
+        ],
+    );
+    assert_eq!(status, 0);
+    let items = json["data"]["items"].as_array().expect("items array");
+    assert_eq!(items.len(), 4);
+    assert!(items.iter().all(|item| item["thread_id"] == THREAD_CONTEXT));
+}
+
+#[test]
+fn recall_groups_multiple_message_hits_by_thread_and_returns_agent_context() {
+    let temp = copied_fixture_home();
+    add_context_thread(&temp);
+    let _ = run_json(&temp, &["--json", "sync"]);
+
+    let (status, json, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "recall",
+            "context question",
+            "--project",
+            PROJECT_CODEX_CWD,
+            "--limit-threads",
+            "5",
+            "--context-window",
+            "1",
+            "--include",
+            "events-summary,text",
+        ],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(json["meta"]["sync_required"], false);
+    let candidates = json["data"]["candidates"].as_array().expect("candidates");
+    let candidate = candidates
+        .iter()
+        .find(|candidate| candidate["thread"]["thread_id"] == THREAD_CONTEXT)
+        .expect("context thread candidate");
+    let matched = candidate["matched_messages"].as_array().expect("matched");
+    assert_eq!(matched.len(), 2);
+    assert_eq!(candidate["context_windows"].as_array().unwrap().len(), 2);
+    assert!(candidate["score"].as_f64().unwrap() > 0.0);
+    assert_eq!(
+        candidate["suggested_next_commands"][0]["command"],
+        "threads read"
+    );
+}
+
+#[test]
+fn recall_can_exclude_current_or_explicit_threads() {
+    let temp = copied_fixture_home();
+    add_context_thread(&temp);
+    let _ = run_json(&temp, &["--json", "sync"]);
+
+    let (status, json, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "recall",
+            "context question",
+            "--project",
+            PROJECT_CODEX_CWD,
+            "--limit-threads",
+            "5",
+            "--exclude-thread",
+            &format!("codex://threads/{THREAD_CONTEXT}"),
+        ],
+    );
+    assert_eq!(status, 0);
+    let candidates = json["data"]["candidates"].as_array().expect("candidates");
+    assert!(
+        candidates
+            .iter()
+            .all(|candidate| { candidate["thread"]["thread_id"] != THREAD_CONTEXT })
+    );
+
+    let output = bin(&temp)
+        .env_remove("CODEX_THREAD_ID")
+        .env_remove("CODEX_SESSION_ID")
+        .args(["--json", "recall", "context", "--exclude-current"])
+        .output()
+        .expect("exclude-current output");
+    let status = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let json = serde_json::from_str::<Value>(&stdout).expect("json stdout");
+    assert_eq!(status, 2);
+    assert_eq!(json["error"]["code"], "usage_error");
+    assert_eq!(
+        json["error"]["details"]["retry_with"],
+        "--exclude-thread <thread-id>"
+    );
+
+    let output = bin(&temp)
+        .env("CODEX_THREAD_ID", THREAD_CONTEXT)
+        .args([
+            "--json",
+            "recall",
+            "context question",
+            "--project",
+            PROJECT_CODEX_CWD,
+            "--exclude-current",
+        ])
+        .output()
+        .expect("exclude-current with env output");
+    let status = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let json = serde_json::from_str::<Value>(&stdout).expect("json stdout");
+    assert_eq!(status, 0);
+    let candidates = json["data"]["candidates"].as_array().expect("candidates");
+    assert!(
+        candidates
+            .iter()
+            .all(|candidate| candidate["thread"]["thread_id"] != THREAD_CONTEXT)
+    );
+}
+
+#[test]
+fn rich_message_search_includes_thread_context_text_and_tool_summaries() {
+    let temp = copied_fixture_home();
+    let _ = run_json(&temp, &["--json", "sync"]);
+
+    let (status, json, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "messages",
+            "search",
+            "archive format",
+            "--limit",
+            "5",
+            "--include",
+            "thread,context,text,events-summary",
+        ],
+    );
+    assert_eq!(status, 0);
+    let items = json["data"]["items"].as_array().expect("items");
+    let hit = &items[0];
+    assert_eq!(hit["thread_title"], "Design codex-threads CLI");
+    assert_eq!(hit["project_cwd"], PROJECT_CODEX_CWD);
+    assert!(hit["text"].as_str().unwrap().contains("archive format"));
+    assert!(hit["context"]["anchor"]["message_id"].is_string());
+    assert!(
+        hit["events_summary"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["kind"] == "function_call")
+    );
+}
+
+#[test]
+fn timeline_returns_turn_groups_and_tool_call_summaries() {
+    let temp = copied_fixture_home();
+    let _ = run_json(&temp, &["--json", "sync"]);
+
+    let (status, json, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "threads",
+            "timeline",
+            THREAD_ONE,
+            "--around",
+            &format!("{THREAD_ONE}:m:1"),
+            "--window",
+            "2",
+        ],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(json["data"]["thread"]["thread_id"], THREAD_ONE);
+    let groups = json["data"]["groups"].as_array().expect("groups");
+    assert!(!groups.is_empty());
+    assert!(
+        json["data"]["events_summary"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["kind"] == "function_call" && item["command"] == "codex --help")
+    );
+}
+
+#[test]
+fn ambiguous_errors_include_agent_action_fields() {
+    let temp = copied_fixture_home();
+    let (status, json, _stderr) = run_json(&temp, &["--json", "threads", "resolve", "tweet idea"]);
+    assert_eq!(status, 6);
+    assert_eq!(json["error"]["code"], "ambiguous");
+    assert!(json["error"]["details"]["candidate_ids"].is_array());
+    assert_eq!(
+        json["error"]["details"]["retry_with"],
+        "threads read <thread-id>"
+    );
+    assert!(json["error"]["details"]["suggested_next_commands"].is_array());
+}

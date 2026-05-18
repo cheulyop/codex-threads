@@ -27,7 +27,7 @@ pub struct SyncSummary {
     pub rebuilt: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ThreadRecord {
     pub thread_id: String,
     pub project_slug: Option<String>,
@@ -46,7 +46,7 @@ pub struct ThreadRecord {
     pub path: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ThreadSearchHit {
     pub thread_id: String,
     pub project_slug: Option<String>,
@@ -56,9 +56,17 @@ pub struct ThreadSearchHit {
     pub source_kind: String,
     pub cwd: Option<String>,
     pub snippet: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events_summary: Option<Vec<ToolCallSummary>>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct MessageRecord {
     pub message_id: String,
     pub thread_id: String,
@@ -71,7 +79,7 @@ pub struct MessageRecord {
     pub snippet: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct MessageSearchHit {
     pub message_id: String,
     pub thread_id: String,
@@ -80,9 +88,23 @@ pub struct MessageSearchHit {
     pub kind: String,
     pub timestamp: Option<String>,
     pub snippet: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<MessageContextRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events_summary: Option<Vec<ToolCallSummary>>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct EventRecord {
     pub event_id: String,
     pub thread_id: String,
@@ -93,7 +115,7 @@ pub struct EventRecord {
     pub payload: Value,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ProjectRecord {
     pub project_slug: String,
     pub project_cwd: Option<String>,
@@ -101,12 +123,145 @@ pub struct ProjectRecord {
     pub last_seen_at: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct MessageContextRecord {
     pub thread: ThreadRecord,
     pub anchor: MessageRecord,
     pub before: Vec<MessageRecord>,
     pub after: Vec<MessageRecord>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct IncludeOptions {
+    pub thread: bool,
+    pub context: bool,
+    pub text: bool,
+    pub events_summary: bool,
+}
+
+impl IncludeOptions {
+    pub fn any(&self) -> bool {
+        self.thread || self.context || self.text || self.events_summary
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RecallOptions {
+    pub query: String,
+    pub project: Option<String>,
+    pub limit_threads: usize,
+    pub context_window: usize,
+    pub cursor: usize,
+    pub max_text_bytes: usize,
+    pub max_context_bytes: usize,
+    pub include: IncludeOptions,
+    pub exclude_threads: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RecallRecord {
+    pub query: String,
+    pub project: Option<String>,
+    pub candidates: Vec<RecallCandidate>,
+    pub limit_threads: usize,
+    pub cursor: usize,
+    pub next_cursor: Option<usize>,
+    pub truncated: bool,
+    pub truncate_policy: String,
+    pub excluded_threads: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RecallCandidate {
+    pub thread: ThreadRecord,
+    pub matched_messages: Vec<MessageSearchHit>,
+    pub context_windows: Vec<MessageContextRecord>,
+    pub events_summary: Vec<ToolCallSummary>,
+    pub score: f64,
+    pub score_breakdown: RecallScoreBreakdown,
+    pub matched_fields: Vec<String>,
+    pub recency_rank: usize,
+    pub project_match: bool,
+    pub ambiguity_reason: Option<String>,
+    pub suggested_next_commands: Vec<SuggestedCommand>,
+    pub provenance: CandidateProvenance,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RecallScoreBreakdown {
+    pub message_hits: usize,
+    pub title_hit: bool,
+    pub project_match: bool,
+    pub recency_rank: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CandidateProvenance {
+    pub source_path: String,
+    pub archived: bool,
+    pub matched_message_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SuggestedCommand {
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolCallSummary {
+    pub event_id: String,
+    pub ordinal: i64,
+    pub timestamp: Option<String>,
+    pub kind: String,
+    pub call_id: Option<String>,
+    pub name: Option<String>,
+    pub command: Option<String>,
+    pub cwd: Option<String>,
+    pub status: Option<String>,
+    pub exit_code: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub output_snippet: Option<String>,
+    pub error_classification: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TimelineRecord {
+    pub thread: ThreadRecord,
+    pub around: Option<String>,
+    pub window: usize,
+    pub groups: Vec<TimelineGroup>,
+    pub events_summary: Vec<ToolCallSummary>,
+    pub truncated: bool,
+    pub truncate_policy: String,
+    pub next_cursor: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TimelineGroup {
+    pub group_index: usize,
+    pub turn_id: Option<String>,
+    pub items: Vec<TimelineItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TimelineItem {
+    pub event_id: String,
+    pub ordinal: i64,
+    pub timestamp: Option<String>,
+    pub record_type: String,
+    pub payload_type: Option<String>,
+    pub role: Option<String>,
+    pub text: Option<String>,
+    pub tool_call: Option<ToolCallSummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IndexHealthRecord {
+    pub sync_required: Option<bool>,
+    pub index_last_sync_at: Option<String>,
+    pub skipped_file_count: Option<i64>,
+    pub stale_index_possible: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -452,10 +607,13 @@ pub fn search_threads(
     query: &str,
     limit: usize,
     project: Option<&str>,
+    exclude_threads: &[String],
+    include: &IncludeOptions,
 ) -> Result<(Vec<ThreadSearchHit>, bool), AppError> {
     let auto_sync = ensure_fresh(paths)?;
     let conn = open_connection(paths, false)?;
     let resolved_project = resolve_project_filter(&conn, project)?;
+    let excluded = normalize_thread_refs(exclude_threads);
     let query = fts_query(query);
     let mut sql = String::from(
         "SELECT t.thread_id, t.project_slug, t.title, t.updated_at, t.started_at,
@@ -473,7 +631,7 @@ pub fn search_threads(
           LIMIT ?2",
     );
 
-    let hits = if let Some(slug) = resolved_project {
+    let mut hits = if let Some(slug) = resolved_project {
         let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
         let rows = stmt
             .query_map(params![query, limit as i64, slug], thread_search_hit_row)
@@ -486,6 +644,10 @@ pub fn search_threads(
             .map_err(sqlite_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?
     };
+    hits.retain(|hit| !excluded.contains(&hit.thread_id));
+    if include.any() {
+        enrich_thread_hits(&conn, &mut hits, include)?;
+    }
     Ok((hits, auto_sync))
 }
 
@@ -495,6 +657,28 @@ pub fn resolve_thread(
 ) -> Result<(ThreadRecord, bool), AppError> {
     let auto_sync = ensure_fresh(paths)?;
     let conn = open_connection(paths, false)?;
+    let normalized = normalize_thread_reference(query);
+
+    if let Some(thread_id) = normalized.as_deref() {
+        if let Some(record) = read_thread_from_conn(&conn, thread_id)? {
+            return Ok((record, auto_sync));
+        }
+        return Err(AppError::with_details(
+            ErrorCode::NotFound,
+            format!("thread '{thread_id}' was not found"),
+            serde_json::json!({
+                "input": query,
+                "normalized_input": thread_id,
+                "not_found_scope": "thread_id",
+                "suggested_next_commands": [
+                    {
+                        "command": "threads search",
+                        "args": [query]
+                    }
+                ]
+            }),
+        ));
+    }
 
     if let Some(record) = read_thread_from_conn(&conn, query)? {
         return Ok((record, auto_sync));
@@ -507,11 +691,21 @@ pub fn resolve_thread(
         return Ok((record, auto_sync));
     }
     if exact_title_matches.len() > 1 {
+        let candidate_ids = exact_title_matches.clone();
         return Err(AppError::with_details(
             ErrorCode::Ambiguous,
             format!("multiple threads exactly matched '{query}'"),
             serde_json::json!({
-                "candidates": thread_hits_for_ids(&conn, &exact_title_matches)?
+                "candidates": thread_hits_for_ids(&conn, &exact_title_matches)?,
+                "candidate_ids": candidate_ids,
+                "retry_with": "threads read <thread-id>",
+                "suggested_next_commands": exact_title_matches
+                    .iter()
+                    .map(|thread_id| serde_json::json!({
+                        "command": "threads read",
+                        "args": [thread_id]
+                    }))
+                    .collect::<Vec<_>>()
             }),
         ));
     }
@@ -525,10 +719,25 @@ pub fn resolve_thread(
         ));
     }
     if candidates.len() > 1 {
+        let candidate_ids = candidates
+            .iter()
+            .map(|candidate| candidate.thread_id.clone())
+            .collect::<Vec<_>>();
         return Err(AppError::with_details(
             ErrorCode::Ambiguous,
             format!("multiple threads matched '{query}'"),
-            serde_json::json!({ "candidates": candidates }),
+            serde_json::json!({
+                "candidates": candidates,
+                "candidate_ids": candidate_ids,
+                "retry_with": "threads read <thread-id>",
+                "suggested_next_commands": candidate_ids
+                    .iter()
+                    .map(|thread_id| serde_json::json!({
+                        "command": "threads read",
+                        "args": [thread_id]
+                    }))
+                    .collect::<Vec<_>>()
+            }),
         ));
     }
     let record = read_thread_from_conn(&conn, &candidates[0].thread_id)?
@@ -542,11 +751,22 @@ pub fn read_thread(
 ) -> Result<(ThreadRecord, bool), AppError> {
     let auto_sync = ensure_fresh(paths)?;
     let conn = open_connection(paths, false)?;
-    let record = read_thread_from_conn(&conn, thread_id)?.ok_or_else(|| {
+    let normalized = normalize_thread_reference(thread_id).unwrap_or_else(|| thread_id.to_string());
+    let record = read_thread_from_conn(&conn, &normalized)?.ok_or_else(|| {
         AppError::with_details(
             ErrorCode::NotFound,
-            format!("thread '{thread_id}' was not found"),
-            serde_json::json!({ "thread_id": thread_id }),
+            format!("thread '{normalized}' was not found"),
+            serde_json::json!({
+                "thread_id": thread_id,
+                "normalized_input": normalized,
+                "not_found_scope": "thread_id",
+                "suggested_next_commands": [
+                    {
+                        "command": "threads search",
+                        "args": [thread_id]
+                    }
+                ]
+            }),
         )
     })?;
     Ok((record, auto_sync))
@@ -557,10 +777,15 @@ pub fn search_messages(
     query: &str,
     limit: usize,
     project: Option<&str>,
+    exclude_threads: &[String],
+    include: &IncludeOptions,
+    context_window: usize,
+    max_text_bytes: usize,
 ) -> Result<(Vec<MessageSearchHit>, bool), AppError> {
     let auto_sync = ensure_fresh(paths)?;
     let conn = open_connection(paths, false)?;
     let resolved_project = resolve_project_filter(&conn, project)?;
+    let excluded = normalize_thread_refs(exclude_threads);
     let query = fts_query(query);
     let mut sql = String::from(
         "SELECT m.message_id, m.thread_id, t.project_slug, m.role, m.kind, m.timestamp,
@@ -578,7 +803,7 @@ pub fn search_messages(
           LIMIT ?2",
     );
 
-    let hits = if let Some(slug) = resolved_project {
+    let mut hits = if let Some(slug) = resolved_project {
         let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
         let rows = stmt
             .query_map(params![query, limit as i64, slug], |row| {
@@ -590,6 +815,13 @@ pub fn search_messages(
                     kind: row.get(4)?,
                     timestamp: row.get(5)?,
                     snippet: row.get(6)?,
+                    thread_title: None,
+                    project_cwd: None,
+                    archived: None,
+                    path: None,
+                    text: None,
+                    context: None,
+                    events_summary: None,
                 })
             })
             .map_err(sqlite_err)?;
@@ -606,11 +838,22 @@ pub fn search_messages(
                     kind: row.get(4)?,
                     timestamp: row.get(5)?,
                     snippet: row.get(6)?,
+                    thread_title: None,
+                    project_cwd: None,
+                    archived: None,
+                    path: None,
+                    text: None,
+                    context: None,
+                    events_summary: None,
                 })
             })
             .map_err(sqlite_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?
     };
+    hits.retain(|hit| !excluded.contains(&hit.thread_id));
+    if include.any() {
+        enrich_message_hits(&conn, &mut hits, include, context_window, max_text_bytes)?;
+    }
     Ok((hits, auto_sync))
 }
 
@@ -618,23 +861,32 @@ pub fn list_messages(
     paths: &ResolvedPaths,
     limit: usize,
     project: Option<&str>,
+    thread: Option<&str>,
     role: Option<String>,
     ascending: bool,
 ) -> Result<(Vec<MessageRecord>, bool), AppError> {
     let auto_sync = ensure_fresh(paths)?;
     let conn = open_connection(paths, false)?;
     let resolved_project = resolve_project_filter(&conn, project)?;
+    let normalized_thread = thread.and_then(normalize_thread_reference);
     let direction = if ascending { "ASC" } else { "DESC" };
     let mut sql = format!(
         "SELECT m.message_id, m.thread_id, t.project_slug, m.turn_id, m.role, m.kind,
                 m.timestamp, m.text, m.snippet
          FROM messages m
          JOIN threads t ON t.thread_id = m.thread_id
-         WHERE t.default_scope = 1"
+         WHERE 1 = 1"
     );
     let mut next_param = 2;
+    if normalized_thread.is_none() {
+        sql.push_str(" AND t.default_scope = 1");
+    }
     if resolved_project.is_some() {
         sql.push_str(&format!(" AND t.project_slug = ?{next_param}"));
+        next_param += 1;
+    }
+    if normalized_thread.is_some() {
+        sql.push_str(&format!(" AND m.thread_id = ?{next_param}"));
         next_param += 1;
     }
     if role.is_some() {
@@ -648,29 +900,64 @@ pub fn list_messages(
           LIMIT ?1"
     ));
 
-    let items = match (resolved_project.as_deref(), role.as_deref()) {
-        (Some(slug), Some(role)) => {
+    let items = match (
+        resolved_project.as_deref(),
+        normalized_thread.as_deref(),
+        role.as_deref(),
+    ) {
+        (Some(slug), Some(thread_id), Some(role)) => {
+            let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(
+                    params![limit as i64, slug, thread_id, role],
+                    message_record_row,
+                )
+                .map_err(sqlite_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?
+        }
+        (Some(slug), Some(thread_id), None) => {
+            let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![limit as i64, slug, thread_id], message_record_row)
+                .map_err(sqlite_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?
+        }
+        (Some(slug), None, Some(role)) => {
             let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
             let rows = stmt
                 .query_map(params![limit as i64, slug, role], message_record_row)
                 .map_err(sqlite_err)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?
         }
-        (Some(slug), None) => {
+        (Some(slug), None, None) => {
             let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
             let rows = stmt
                 .query_map(params![limit as i64, slug], message_record_row)
                 .map_err(sqlite_err)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?
         }
-        (None, Some(role)) => {
+        (None, Some(thread_id), Some(role)) => {
+            let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![limit as i64, thread_id, role], message_record_row)
+                .map_err(sqlite_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?
+        }
+        (None, Some(thread_id), None) => {
+            let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![limit as i64, thread_id], message_record_row)
+                .map_err(sqlite_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?
+        }
+        (None, None, Some(role)) => {
             let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
             let rows = stmt
                 .query_map(params![limit as i64, role], message_record_row)
                 .map_err(sqlite_err)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?
         }
-        (None, None) => {
+        (None, None, None) => {
             let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
             let rows = stmt
                 .query_map(params![limit as i64], message_record_row)
@@ -687,6 +974,8 @@ pub fn read_message(
 ) -> Result<(MessageRecord, bool), AppError> {
     let auto_sync = ensure_fresh(paths)?;
     let conn = open_connection(paths, false)?;
+    let normalized =
+        normalize_message_reference(message_id).unwrap_or_else(|| message_id.to_string());
     let mut stmt = conn
         .prepare(
             "SELECT m.message_id, m.thread_id, t.project_slug, m.turn_id, m.role, m.kind,
@@ -697,14 +986,24 @@ pub fn read_message(
         )
         .map_err(sqlite_err)?;
     let record = stmt
-        .query_row([message_id], message_record_row)
+        .query_row([normalized.as_str()], message_record_row)
         .optional()
         .map_err(sqlite_err)?
         .ok_or_else(|| {
             AppError::with_details(
                 ErrorCode::NotFound,
-                format!("message '{message_id}' was not found"),
-                serde_json::json!({ "message_id": message_id }),
+                format!("message '{normalized}' was not found"),
+                serde_json::json!({
+                    "message_id": message_id,
+                    "normalized_input": normalized,
+                    "not_found_scope": "message_id",
+                    "suggested_next_commands": [
+                        {
+                            "command": "messages search",
+                            "args": [message_id]
+                        }
+                    ]
+                }),
             )
         })?;
     Ok((record, auto_sync))
@@ -718,11 +1017,23 @@ pub fn message_context(
 ) -> Result<(MessageContextRecord, bool), AppError> {
     let auto_sync = ensure_fresh(paths)?;
     let conn = open_connection(paths, false)?;
-    let anchor = read_message_with_ordinal(&conn, message_id)?.ok_or_else(|| {
+    let normalized =
+        normalize_message_reference(message_id).unwrap_or_else(|| message_id.to_string());
+    let anchor = read_message_with_ordinal(&conn, &normalized)?.ok_or_else(|| {
         AppError::with_details(
             ErrorCode::NotFound,
-            format!("message '{message_id}' was not found"),
-            serde_json::json!({ "message_id": message_id }),
+            format!("message '{normalized}' was not found"),
+            serde_json::json!({
+                "message_id": message_id,
+                "normalized_input": normalized,
+                "not_found_scope": "message_id",
+                "suggested_next_commands": [
+                    {
+                        "command": "messages search",
+                        "args": [message_id]
+                    }
+                ]
+            }),
         )
     })?;
     let thread = read_thread_from_conn(&conn, &anchor.record.thread_id)?
@@ -752,6 +1063,768 @@ pub fn message_context(
     ))
 }
 
+fn normalize_thread_refs(inputs: &[String]) -> BTreeSet<String> {
+    inputs
+        .iter()
+        .filter_map(|input| normalize_thread_reference(input))
+        .collect()
+}
+
+fn enrich_thread_hits(
+    conn: &Connection,
+    hits: &mut [ThreadSearchHit],
+    include: &IncludeOptions,
+) -> Result<(), AppError> {
+    for hit in hits {
+        if let Some(thread) = read_thread_from_conn(conn, &hit.thread_id)? {
+            hit.project_cwd = thread.project_cwd.clone();
+            hit.archived = Some(thread.archived);
+            hit.path = Some(thread.path.clone());
+            if include.events_summary {
+                hit.events_summary = Some(tool_summaries_for_thread(conn, &hit.thread_id, 20)?);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn enrich_message_hits(
+    conn: &Connection,
+    hits: &mut [MessageSearchHit],
+    include: &IncludeOptions,
+    context_window: usize,
+    max_text_bytes: usize,
+) -> Result<(), AppError> {
+    for hit in hits {
+        if let Some(thread) = read_thread_from_conn(conn, &hit.thread_id)? {
+            hit.thread_title = thread.title.clone();
+            hit.project_cwd = thread.project_cwd.clone();
+            hit.archived = Some(thread.archived);
+            hit.path = Some(thread.path.clone());
+        }
+        if include.text {
+            if let Some(message) = read_message_record_from_conn(conn, &hit.message_id)? {
+                let (text, _) = truncate_text(&message.text, max_text_bytes);
+                hit.text = Some(text);
+            }
+        }
+        if include.context {
+            if let Some(mut context) =
+                message_context_from_conn(conn, &hit.message_id, context_window, context_window)?
+            {
+                truncate_context(&mut context, max_text_bytes);
+                hit.context = Some(context);
+            }
+        }
+        if include.events_summary {
+            hit.events_summary = Some(tool_summaries_for_thread(conn, &hit.thread_id, 20)?);
+        }
+    }
+    Ok(())
+}
+
+fn truncate_context(context: &mut MessageContextRecord, max_text_bytes: usize) {
+    context.anchor.text = truncate_text(&context.anchor.text, max_text_bytes).0;
+    for item in &mut context.before {
+        item.text = truncate_text(&item.text, max_text_bytes).0;
+    }
+    for item in &mut context.after {
+        item.text = truncate_text(&item.text, max_text_bytes).0;
+    }
+}
+
+fn message_context_from_conn(
+    conn: &Connection,
+    message_id: &str,
+    before: usize,
+    after: usize,
+) -> Result<Option<MessageContextRecord>, AppError> {
+    let Some(anchor) = read_message_with_ordinal(conn, message_id)? else {
+        return Ok(None);
+    };
+    let Some(thread) = read_thread_from_conn(conn, &anchor.record.thread_id)? else {
+        return Ok(None);
+    };
+    let before_items = read_context_window(
+        conn,
+        &anchor.record.thread_id,
+        anchor.ordinal.saturating_sub(before as i64),
+        anchor.ordinal - 1,
+    )?;
+    let after_items = read_context_window(
+        conn,
+        &anchor.record.thread_id,
+        anchor.ordinal + 1,
+        anchor.ordinal + after as i64,
+    )?;
+    Ok(Some(MessageContextRecord {
+        thread,
+        anchor: anchor.record,
+        before: before_items,
+        after: after_items,
+    }))
+}
+
+fn read_message_record_from_conn(
+    conn: &Connection,
+    message_id: &str,
+) -> Result<Option<MessageRecord>, AppError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.message_id, m.thread_id, t.project_slug, m.turn_id, m.role, m.kind,
+                    m.timestamp, m.text, m.snippet
+             FROM messages m
+             JOIN threads t ON t.thread_id = m.thread_id
+             WHERE m.message_id = ?1",
+        )
+        .map_err(sqlite_err)?;
+    stmt.query_row([message_id], message_record_row)
+        .optional()
+        .map_err(sqlite_err)
+}
+
+fn indexed_events_for_thread(
+    conn: &Connection,
+    thread_id: &str,
+    limit: usize,
+    cursor: usize,
+) -> Result<Vec<IndexedEvent>, AppError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT event_id, thread_id, ordinal, timestamp, record_type, payload_type,
+                    file_path, byte_start, byte_len
+             FROM events
+             WHERE thread_id = ?1
+             ORDER BY ordinal
+             LIMIT ?2 OFFSET ?3",
+        )
+        .map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map(params![thread_id, limit as i64, cursor as i64], |row| {
+            Ok(IndexedEvent {
+                event_id: row.get(0)?,
+                thread_id: row.get(1)?,
+                ordinal: row.get(2)?,
+                timestamp: row.get(3)?,
+                record_type: row.get(4)?,
+                payload_type: row.get(5)?,
+                file_path: Utf8PathBuf::from(row.get::<_, String>(6)?),
+                byte_start: row.get(7)?,
+                byte_len: row.get(8)?,
+            })
+        })
+        .map_err(sqlite_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
+}
+
+fn tool_summaries_for_thread(
+    conn: &Connection,
+    thread_id: &str,
+    limit: usize,
+) -> Result<Vec<ToolCallSummary>, AppError> {
+    let indexed = indexed_events_for_thread(conn, thread_id, 10_000, 0)?;
+    let mut summaries = Vec::new();
+    let mut open_files: BTreeMap<String, File> = BTreeMap::new();
+    for event in indexed {
+        let path = event.file_path.to_string();
+        if !open_files.contains_key(&path) {
+            let file = File::open(&event.file_path)
+                .map_err(|error| io_error(&format!("failed to open {}", event.file_path), error))?;
+            open_files.insert(path.clone(), file);
+        }
+        let file = open_files
+            .get_mut(&path)
+            .ok_or_else(|| internal("event source file cache disappeared"))?;
+        let payload = read_payload(file, &event)?;
+        if let Some(summary) = tool_summary_from_payload(&event, &payload) {
+            summaries.push(summary);
+            if summaries.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(summaries)
+}
+
+fn tool_summary_from_payload(event: &IndexedEvent, payload: &Value) -> Option<ToolCallSummary> {
+    let kind = payload
+        .get("type")
+        .and_then(Value::as_str)
+        .or(event.payload_type.as_deref())
+        .unwrap_or(event.record_type.as_str());
+
+    match kind {
+        "function_call" => {
+            let call_id = payload
+                .get("call_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let name = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let arguments = payload.get("arguments").and_then(Value::as_str);
+            let parsed_args = arguments.and_then(|value| serde_json::from_str::<Value>(value).ok());
+            Some(ToolCallSummary {
+                event_id: event.event_id.clone(),
+                ordinal: event.ordinal,
+                timestamp: event.timestamp.clone(),
+                kind: "function_call".to_string(),
+                call_id,
+                name,
+                command: parsed_args
+                    .as_ref()
+                    .and_then(|value| value.get("cmd"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                cwd: parsed_args
+                    .as_ref()
+                    .and_then(|value| value.get("workdir"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                status: None,
+                exit_code: None,
+                duration_ms: None,
+                output_snippet: arguments.map(|value| truncate_text(value, 500).0),
+                error_classification: None,
+            })
+        }
+        "function_call_output" => Some(ToolCallSummary {
+            event_id: event.event_id.clone(),
+            ordinal: event.ordinal,
+            timestamp: event.timestamp.clone(),
+            kind: "function_call_output".to_string(),
+            call_id: payload
+                .get("call_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            name: None,
+            command: None,
+            cwd: None,
+            status: None,
+            exit_code: None,
+            duration_ms: None,
+            output_snippet: payload
+                .get("output")
+                .and_then(Value::as_str)
+                .map(|value| truncate_text(value, 500).0),
+            error_classification: None,
+        }),
+        "exec_command_end" => {
+            let exit_code = payload.get("exit_code").and_then(Value::as_i64);
+            let status = payload
+                .get("status")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let output = payload
+                .get("aggregated_output")
+                .or_else(|| payload.get("stdout"))
+                .or_else(|| payload.get("stderr"))
+                .and_then(Value::as_str)
+                .map(|value| truncate_text(value, 500).0);
+            let command = payload.get("command").and_then(|value| {
+                value.as_array().map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+            });
+            let error_classification =
+                classify_tool_error(exit_code, status.as_deref(), output.as_deref());
+            Some(ToolCallSummary {
+                event_id: event.event_id.clone(),
+                ordinal: event.ordinal,
+                timestamp: event.timestamp.clone(),
+                kind: "exec_command_end".to_string(),
+                call_id: payload
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                name: Some("exec_command".to_string()),
+                command,
+                cwd: payload
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                status,
+                exit_code,
+                duration_ms: duration_ms(payload),
+                output_snippet: output,
+                error_classification,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn classify_tool_error(
+    exit_code: Option<i64>,
+    status: Option<&str>,
+    output: Option<&str>,
+) -> Option<String> {
+    let output = output.unwrap_or("");
+    if output.contains("database is locked") {
+        return Some("sqlite_locked".to_string());
+    }
+    if matches!(status, Some("failed")) {
+        return Some("tool_failed".to_string());
+    }
+    if exit_code.is_some_and(|code| code != 0) {
+        return Some("non_zero_exit".to_string());
+    }
+    None
+}
+
+fn duration_ms(payload: &Value) -> Option<i64> {
+    let duration = payload.get("duration")?;
+    let secs = duration.get("secs").and_then(Value::as_i64).unwrap_or(0);
+    let nanos = duration.get("nanos").and_then(Value::as_i64).unwrap_or(0);
+    Some(secs * 1000 + nanos / 1_000_000)
+}
+
+pub fn recall(
+    paths: &ResolvedPaths,
+    options: RecallOptions,
+) -> Result<(RecallRecord, bool), AppError> {
+    let auto_sync = ensure_fresh(paths)?;
+    let conn = open_connection(paths, false)?;
+    let resolved_project = resolve_project_filter(&conn, options.project.as_deref())?;
+    let excluded = normalize_thread_refs(&options.exclude_threads);
+    let search_limit = options
+        .limit_threads
+        .saturating_mul(12)
+        .max(options.limit_threads);
+    let mut include = options.include.clone();
+    include.thread = true;
+    include.context = true;
+    let mut message_hits = search_messages_from_conn(
+        &conn,
+        &options.query,
+        search_limit,
+        resolved_project.as_deref(),
+        &excluded,
+    )?;
+    enrich_message_hits(
+        &conn,
+        &mut message_hits,
+        &include,
+        options.context_window,
+        options.max_text_bytes,
+    )?;
+
+    let mut by_thread: BTreeMap<String, Vec<MessageSearchHit>> = BTreeMap::new();
+    for hit in message_hits {
+        by_thread
+            .entry(hit.thread_id.clone())
+            .or_default()
+            .push(hit);
+    }
+
+    let mut thread_hits = search_threads_inner(&conn, &options.query, options.limit_threads * 4)?;
+    thread_hits.retain(|hit| {
+        !excluded.contains(&hit.thread_id)
+            && resolved_project
+                .as_ref()
+                .map(|project| hit.project_slug.as_ref() == Some(project))
+                .unwrap_or(true)
+    });
+    for hit in thread_hits {
+        by_thread.entry(hit.thread_id).or_default();
+    }
+
+    let query_terms = options
+        .query
+        .split_whitespace()
+        .map(|term| term.to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    let mut candidates = Vec::new();
+    for (thread_id, mut hits) in by_thread {
+        let Some(thread) = read_thread_from_conn(&conn, &thread_id)? else {
+            continue;
+        };
+        let title_hit = thread
+            .title
+            .as_deref()
+            .map(|title| {
+                let title = title.to_ascii_lowercase();
+                query_terms.iter().any(|term| title.contains(term))
+            })
+            .unwrap_or(false);
+        let project_match = resolved_project
+            .as_ref()
+            .map(|project| thread.project_slug.as_ref() == Some(project))
+            .unwrap_or(false);
+        hits.sort_by(|a, b| a.message_id.cmp(&b.message_id));
+        let mut context_windows = Vec::new();
+        for hit in &hits {
+            if let Some(context) = message_context_from_conn(
+                &conn,
+                &hit.message_id,
+                options.context_window,
+                options.context_window,
+            )? {
+                context_windows.push(context);
+            }
+        }
+        let events_summary = if options.include.events_summary {
+            tool_summaries_for_thread(&conn, &thread_id, 20)?
+        } else {
+            Vec::new()
+        };
+        let message_hits = hits.len();
+        let matched_fields = recall_matched_fields(message_hits, title_hit, project_match);
+        let score_breakdown = RecallScoreBreakdown {
+            message_hits,
+            title_hit,
+            project_match,
+            recency_rank: 0,
+        };
+        let suggested_next_commands = vec![
+            SuggestedCommand {
+                command: "threads read".to_string(),
+                args: vec![thread.thread_id.clone()],
+            },
+            SuggestedCommand {
+                command: "threads timeline".to_string(),
+                args: vec![
+                    thread.thread_id.clone(),
+                    "--window".to_string(),
+                    "3".to_string(),
+                ],
+            },
+        ];
+        candidates.push(RecallCandidate {
+            provenance: CandidateProvenance {
+                source_path: thread.path.clone(),
+                archived: thread.archived,
+                matched_message_ids: hits.iter().map(|hit| hit.message_id.clone()).collect(),
+            },
+            thread,
+            matched_messages: hits,
+            context_windows,
+            events_summary,
+            score: 0.0,
+            score_breakdown,
+            matched_fields,
+            recency_rank: 0,
+            project_match,
+            ambiguity_reason: None,
+            suggested_next_commands,
+        });
+    }
+
+    candidates.sort_by(|a, b| {
+        let a_updated = a.thread.updated_at.as_deref().unwrap_or("");
+        let b_updated = b.thread.updated_at.as_deref().unwrap_or("");
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b_updated.cmp(a_updated))
+            .then_with(|| a.thread.thread_id.cmp(&b.thread.thread_id))
+    });
+    for (index, candidate) in candidates.iter_mut().enumerate() {
+        candidate.recency_rank = index + 1;
+        candidate.score_breakdown.recency_rank = index + 1;
+        candidate.score = recall_score(&candidate.score_breakdown);
+        if candidate.matched_messages.is_empty() && candidate.score_breakdown.title_hit {
+            candidate.ambiguity_reason =
+                Some("title-only match; inspect timeline before relying on it".to_string());
+        }
+    }
+    candidates.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.recency_rank.cmp(&b.recency_rank))
+            .then_with(|| a.thread.thread_id.cmp(&b.thread.thread_id))
+    });
+
+    let total = candidates.len();
+    let start = options.cursor.min(total);
+    let end = (start + options.limit_threads).min(total);
+    let mut page = candidates[start..end].to_vec();
+    let next_cursor = (end < total).then_some(end);
+    let mut truncated = next_cursor.is_some();
+    if options.max_context_bytes > 0 {
+        for candidate in &mut page {
+            for context in &mut candidate.context_windows {
+                truncate_context(context, options.max_context_bytes);
+            }
+        }
+    }
+    if options.max_text_bytes > 0 {
+        for candidate in &mut page {
+            for hit in &mut candidate.matched_messages {
+                if let Some(text) = hit.text.as_mut() {
+                    let (new_text, was_truncated) = truncate_text(text, options.max_text_bytes);
+                    *text = new_text;
+                    truncated |= was_truncated;
+                }
+            }
+        }
+    }
+
+    Ok((
+        RecallRecord {
+            query: options.query,
+            project: options.project,
+            candidates: page,
+            limit_threads: options.limit_threads,
+            cursor: options.cursor,
+            next_cursor,
+            truncated,
+            truncate_policy: format!(
+                "max_text_bytes={}, max_context_bytes={}, cursor={}",
+                options.max_text_bytes, options.max_context_bytes, options.cursor
+            ),
+            excluded_threads: excluded.into_iter().collect(),
+        },
+        auto_sync,
+    ))
+}
+
+fn recall_matched_fields(message_hits: usize, title_hit: bool, project_match: bool) -> Vec<String> {
+    let mut fields = Vec::new();
+    if message_hits > 0 {
+        fields.push("messages".to_string());
+    }
+    if title_hit {
+        fields.push("title".to_string());
+    }
+    if project_match {
+        fields.push("project".to_string());
+    }
+    fields
+}
+
+fn recall_score(score: &RecallScoreBreakdown) -> f64 {
+    let mut value = score.message_hits as f64 * 10.0;
+    if score.title_hit {
+        value += 5.0;
+    }
+    if score.project_match {
+        value += 3.0;
+    }
+    if score.recency_rank > 0 {
+        value += 1.0 / score.recency_rank as f64;
+    }
+    value
+}
+
+fn search_messages_from_conn(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+    project_slug: Option<&str>,
+    excluded: &BTreeSet<String>,
+) -> Result<Vec<MessageSearchHit>, AppError> {
+    let query = fts_query(query);
+    let mut sql = String::from(
+        "SELECT m.message_id, m.thread_id, t.project_slug, m.role, m.kind, m.timestamp,
+                snippet(message_fts, 2, '', '', ' ... ', 18) AS snippet
+         FROM message_fts
+         JOIN messages m USING(message_id)
+         JOIN threads t ON t.thread_id = m.thread_id
+         WHERE message_fts MATCH ?1 AND t.default_scope = 1",
+    );
+    if project_slug.is_some() {
+        sql.push_str(" AND t.project_slug = ?3");
+    }
+    sql.push_str(
+        " ORDER BY bm25(message_fts), COALESCE(m.timestamp, '') DESC, m.message_id
+          LIMIT ?2",
+    );
+    let mut hits = if let Some(slug) = project_slug {
+        let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![query, limit as i64, slug], message_search_hit_row)
+            .map_err(sqlite_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?
+    } else {
+        let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![query, limit as i64], message_search_hit_row)
+            .map_err(sqlite_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?
+    };
+    hits.retain(|hit| !excluded.contains(&hit.thread_id));
+    Ok(hits)
+}
+
+fn message_search_hit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSearchHit> {
+    Ok(MessageSearchHit {
+        message_id: row.get(0)?,
+        thread_id: row.get(1)?,
+        project_slug: row.get(2)?,
+        role: row.get(3)?,
+        kind: row.get(4)?,
+        timestamp: row.get(5)?,
+        snippet: row.get(6)?,
+        thread_title: None,
+        project_cwd: None,
+        archived: None,
+        path: None,
+        text: None,
+        context: None,
+        events_summary: None,
+    })
+}
+
+pub fn timeline(
+    paths: &ResolvedPaths,
+    thread_id: &str,
+    around: Option<&str>,
+    window: usize,
+    cursor: usize,
+    max_text_bytes: usize,
+) -> Result<(TimelineRecord, bool), AppError> {
+    let auto_sync = ensure_fresh(paths)?;
+    let conn = open_connection(paths, false)?;
+    let normalized_thread =
+        normalize_thread_reference(thread_id).unwrap_or_else(|| thread_id.to_string());
+    let thread = read_thread_from_conn(&conn, &normalized_thread)?.ok_or_else(|| {
+        AppError::with_details(
+            ErrorCode::NotFound,
+            format!("thread '{normalized_thread}' was not found"),
+            serde_json::json!({
+                "thread_id": thread_id,
+                "normalized_input": normalized_thread,
+                "not_found_scope": "thread_id"
+            }),
+        )
+    })?;
+    let normalized_around = around.and_then(normalize_message_reference);
+    let around_turn_id = normalized_around
+        .as_deref()
+        .and_then(|message_id| {
+            read_message_record_from_conn(&conn, message_id)
+                .ok()
+                .flatten()
+        })
+        .and_then(|message| message.turn_id);
+    let limit = window.saturating_mul(80).max(80);
+    let indexed = indexed_events_for_thread(&conn, &thread.thread_id, limit + 1, cursor)?;
+    let truncated = indexed.len() > limit;
+    let next_cursor = truncated.then_some(cursor + limit);
+    let indexed = indexed.into_iter().take(limit).collect::<Vec<_>>();
+    let mut groups = Vec::<TimelineGroup>::new();
+    let mut current_group = TimelineGroup {
+        group_index: 1,
+        turn_id: None,
+        items: Vec::new(),
+    };
+    let mut open_files: BTreeMap<String, File> = BTreeMap::new();
+    let mut summaries = Vec::new();
+    for event in indexed {
+        let path = event.file_path.to_string();
+        if !open_files.contains_key(&path) {
+            let file = File::open(&event.file_path)
+                .map_err(|error| io_error(&format!("failed to open {}", event.file_path), error))?;
+            open_files.insert(path.clone(), file);
+        }
+        let file = open_files
+            .get_mut(&path)
+            .ok_or_else(|| internal("event source file cache disappeared"))?;
+        let payload = read_payload(file, &event)?;
+        let turn_id = payload
+            .get("turn_id")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let starts_group = matches!(
+            event.payload_type.as_deref(),
+            Some("user_message") | Some("turn_context") | Some("task_started")
+        ) || current_group.turn_id.is_some()
+            && turn_id.is_some()
+            && current_group.turn_id != turn_id;
+        if starts_group && !current_group.items.is_empty() {
+            groups.push(current_group);
+            current_group = TimelineGroup {
+                group_index: groups.len() + 1,
+                turn_id: turn_id.clone(),
+                items: Vec::new(),
+            };
+        }
+        if current_group.turn_id.is_none() {
+            current_group.turn_id = turn_id;
+        }
+        let tool_call = tool_summary_from_payload(&event, &payload);
+        if let Some(summary) = tool_call.clone() {
+            summaries.push(summary);
+        }
+        let text = timeline_text(&payload).map(|value| truncate_text(&value, max_text_bytes).0);
+        current_group.items.push(TimelineItem {
+            event_id: event.event_id.clone(),
+            ordinal: event.ordinal,
+            timestamp: event.timestamp.clone(),
+            record_type: event.record_type.clone(),
+            payload_type: event.payload_type.clone(),
+            role: payload
+                .get("role")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            text,
+            tool_call,
+        });
+    }
+    if !current_group.items.is_empty() {
+        groups.push(current_group);
+    }
+
+    if let Some(anchor_turn_id) = around_turn_id.as_deref() {
+        if let Some(anchor_index) = groups
+            .iter()
+            .position(|group| group.turn_id.as_deref() == Some(anchor_turn_id))
+        {
+            let start = anchor_index.saturating_sub(window);
+            let end = (anchor_index + window + 1).min(groups.len());
+            groups = groups[start..end].to_vec();
+        }
+    }
+
+    Ok((
+        TimelineRecord {
+            thread,
+            around: normalized_around,
+            window,
+            groups,
+            events_summary: summaries,
+            truncated,
+            truncate_policy: format!(
+                "limit={}, cursor={}, max_text_bytes={}",
+                limit, cursor, max_text_bytes
+            ),
+            next_cursor,
+        },
+        auto_sync,
+    ))
+}
+
+fn timeline_text(payload: &Value) -> Option<String> {
+    if let Some(message) = payload.get("message").and_then(Value::as_str) {
+        return Some(message.to_string());
+    }
+    if let Some(text) = payload.get("text").and_then(Value::as_str) {
+        return Some(text.to_string());
+    }
+    if let Some(content) = payload.get("content").and_then(Value::as_array) {
+        let text = content
+            .iter()
+            .filter_map(|item| {
+                item.get("text")
+                    .or_else(|| item.get("input_text"))
+                    .and_then(Value::as_str)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    None
+}
+
 pub fn read_events(
     paths: &ResolvedPaths,
     thread_id: &str,
@@ -759,6 +1832,7 @@ pub fn read_events(
 ) -> Result<(Vec<EventRecord>, bool), AppError> {
     let auto_sync = ensure_fresh(paths)?;
     let conn = open_connection(paths, false)?;
+    let normalized = normalize_thread_reference(thread_id).unwrap_or_else(|| thread_id.to_string());
     let mut stmt = conn
         .prepare(
             "SELECT event_id, thread_id, ordinal, timestamp, record_type, payload_type,
@@ -770,7 +1844,7 @@ pub fn read_events(
         )
         .map_err(sqlite_err)?;
     let rows = stmt
-        .query_map(params![thread_id, limit as i64], |row| {
+        .query_map(params![normalized.as_str(), limit as i64], |row| {
             Ok(IndexedEvent {
                 event_id: row.get(0)?,
                 thread_id: row.get(1)?,
@@ -788,8 +1862,18 @@ pub fn read_events(
     if indexed.is_empty() {
         return Err(AppError::with_details(
             ErrorCode::NotFound,
-            format!("thread '{thread_id}' was not found"),
-            serde_json::json!({ "thread_id": thread_id }),
+            format!("thread '{normalized}' was not found"),
+            serde_json::json!({
+                "thread_id": thread_id,
+                "normalized_input": normalized,
+                "not_found_scope": "thread_id",
+                "suggested_next_commands": [
+                    {
+                        "command": "threads search",
+                        "args": [thread_id]
+                    }
+                ]
+            }),
         ));
     }
     let file_path = indexed[0].file_path.clone();
@@ -1036,6 +2120,31 @@ pub fn stats(paths: &ResolvedPaths) -> Result<(StatsRecord, bool), AppError> {
         },
         auto_sync,
     ))
+}
+
+pub fn index_health(paths: &ResolvedPaths) -> Result<IndexHealthRecord, AppError> {
+    if !paths.index_path.exists() {
+        return Ok(IndexHealthRecord {
+            sync_required: Some(true),
+            index_last_sync_at: None,
+            skipped_file_count: None,
+            stale_index_possible: true,
+        });
+    }
+
+    let conn = open_connection(paths, false)?;
+    let index_last_sync_at = state_value(&conn, "last_sync_at")?;
+    let skipped_file_count = scalar_count(&conn, "skipped_files").ok();
+    let sync_required = match discover_archives(paths) {
+        Ok(inventory) => needs_sync(paths, &inventory).ok(),
+        Err(_) => None,
+    };
+    Ok(IndexHealthRecord {
+        sync_required,
+        index_last_sync_at,
+        skipped_file_count,
+        stale_index_possible: sync_required.unwrap_or(true),
+    })
 }
 
 fn needs_sync(paths: &ResolvedPaths, inventory: &ArchiveInventory) -> Result<bool, AppError> {
@@ -1719,6 +2828,10 @@ fn thread_hits_for_ids(
                     source_kind: row.get(5)?,
                     cwd: row.get(6)?,
                     snippet: title.unwrap_or_default(),
+                    project_cwd: None,
+                    archived: None,
+                    path: None,
+                    events_summary: None,
                 })
             })
             .optional()
@@ -1764,6 +2877,10 @@ fn thread_search_hit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSear
         source_kind: row.get(5)?,
         cwd: row.get(6)?,
         snippet: row.get(7)?,
+        project_cwd: None,
+        archived: None,
+        path: None,
+        events_summary: None,
     })
 }
 
@@ -2044,4 +3161,92 @@ fn fts_query(input: &str) -> String {
     } else {
         terms.join(" ")
     }
+}
+
+pub fn normalize_thread_reference(input: &str) -> Option<String> {
+    extract_uuid(input)
+}
+
+pub fn normalize_message_reference(input: &str) -> Option<String> {
+    if is_message_id(input.trim()) {
+        return Some(input.trim().to_string());
+    }
+    let text = input.trim();
+    let bytes = text.as_bytes();
+    for start in 0..bytes.len() {
+        if let Some(uuid) = extract_uuid(&text[start..]) {
+            let uuid_start = text[start..].find(&uuid).map(|offset| start + offset)?;
+            let after_uuid = uuid_start + uuid.len();
+            let suffix = &text[after_uuid..];
+            if let Some(rest) = suffix.strip_prefix(":m:") {
+                let digits = rest
+                    .chars()
+                    .take_while(|ch| ch.is_ascii_digit())
+                    .collect::<String>();
+                if !digits.is_empty() {
+                    return Some(format!("{uuid}:m:{digits}"));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_message_id(value: &str) -> bool {
+    let Some((thread_id, ordinal)) = value.split_once(":m:") else {
+        return false;
+    };
+    is_uuid(thread_id) && !ordinal.is_empty() && ordinal.chars().all(|ch| ch.is_ascii_digit())
+}
+
+fn extract_uuid(input: &str) -> Option<String> {
+    let chars = input.char_indices().collect::<Vec<_>>();
+    for (idx, _) in &chars {
+        let candidate = input.get(*idx..(*idx + 36));
+        if let Some(candidate) = candidate {
+            if is_uuid(candidate) {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_uuid(value: &str) -> bool {
+    if value.len() != 36 {
+        return false;
+    }
+    for (index, ch) in value.chars().enumerate() {
+        match index {
+            8 | 13 | 18 | 23 => {
+                if ch != '-' {
+                    return false;
+                }
+            }
+            _ => {
+                if !ch.is_ascii_hexdigit() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn truncate_text(value: &str, max_bytes: usize) -> (String, bool) {
+    if max_bytes == 0 || value.len() <= max_bytes {
+        return (value.to_string(), false);
+    }
+    let mut end = 0;
+    for (index, _) in value.char_indices() {
+        if index <= max_bytes {
+            end = index;
+        } else {
+            break;
+        }
+    }
+    if end == 0 {
+        return (String::new(), true);
+    }
+    (value[..end].to_string(), true)
 }

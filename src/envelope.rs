@@ -7,6 +7,14 @@ pub struct Meta {
     pub generated_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_sync_performed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_required: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_last_sync_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_file_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_index_possible: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -31,7 +39,22 @@ impl<T: Serialize> Envelope<T> {
             meta: Meta {
                 generated_at: now_rfc3339(),
                 auto_sync_performed,
+                sync_required: None,
+                index_last_sync_at: None,
+                skipped_file_count: None,
+                stale_index_possible: None,
             },
+            error: None,
+        }
+    }
+
+    pub fn success_with_meta(command: impl Into<String>, data: T, meta: Meta) -> Self {
+        Self {
+            schema_version: 1,
+            command: command.into(),
+            ok: true,
+            data: Some(data),
+            meta,
             error: None,
         }
     }
@@ -51,8 +74,25 @@ impl Envelope<serde_json::Value> {
             meta: Meta {
                 generated_at: now_rfc3339(),
                 auto_sync_performed,
+                sync_required: None,
+                index_last_sync_at: None,
+                skipped_file_count: None,
+                stale_index_possible: None,
             },
             error: Some(error.body()),
+        }
+    }
+}
+
+impl Meta {
+    pub fn basic(auto_sync_performed: Option<bool>) -> Self {
+        Self {
+            generated_at: now_rfc3339(),
+            auto_sync_performed,
+            sync_required: None,
+            index_last_sync_at: None,
+            skipped_file_count: None,
+            stale_index_possible: None,
         }
     }
 }

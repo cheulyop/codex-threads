@@ -34,10 +34,38 @@ without loading raw transcripts into context.
 - **Always pass `--json`** unless a human-readable dump is actually wanted.
   Every read/search/list returns a stable envelope:
   `{ schema_version, command, ok, data, meta, error }`.
+- **Prefer `recall` first for agent work.** When the user asks to find prior
+  context by topic, start with one rich, thread-deduped call instead of manually
+  chaining `doctor -> search -> context -> read`:
+
+  ```bash
+  codex-threads --json recall "<query>" --limit-threads 8 --context-window 6 --include events-summary,text
+  ```
+
+  Use `--project <cwd-or-slug>` when the workspace is known. Use
+  `--exclude-thread <id-or-uri>` or `--exclude-current` to keep the current
+  investigation thread out of the candidate set.
 - **IDs are stable.** `thread_id` is the session UUID parsed from the JSONL
   filename. `message_id` is `{thread_id}:m:{ordinal}`. `event_id` is
   `{thread_id}:e:{ordinal}`. Ordinals are assigned in on-disk order during
   parsing and are stable across syncs of the same underlying file.
+- **Thread references are normalized.** Exact thread commands accept bare
+  UUIDs, `codex://threads/<uuid>`, rollout JSONL paths, and rollout filenames.
+  Message commands accept stable message ids and URI-prefixed message ids where
+  applicable.
+- **Use rich includes when reducing round trips matters.** `threads search` and
+  `messages search` support `--include thread,context,text,events-summary`.
+  This keeps default output small but lets agents request thread metadata,
+  nearby context, full text, and tool-call summaries in one call.
+- **Use `threads timeline` for behavioral debugging.** When the question is
+  "what happened in this thread?", call:
+
+  ```bash
+  codex-threads --json threads timeline <thread-id-or-uri> --around <message-id> --window 3
+  ```
+
+  Timeline output groups user prompts, assistant messages, function/tool calls,
+  outputs, exit codes, durations, and error classifications where possible.
 - **Exit codes are stable.** `0` ok, `2` usage error, `3` archive not found,
   `4` index missing, `5` not found, `6` ambiguous, `7` sync failed.
 - **Default scope excludes subagents.** Search results are always filtered to
@@ -67,6 +95,7 @@ errors, and agent-friendly subcommands.
 Usage: codex-threads [OPTIONS] <COMMAND>
 
 Commands:
+  recall    Recover prior context in one agent-oriented call
   sync      Refresh the local derived index from Codex archives
   doctor    Inspect archive discovery, index health, and sync readiness
   projects  List indexed projects
@@ -90,15 +119,18 @@ Options:
 Examples:
   codex-threads --json sync
   codex-threads --json doctor
+  codex-threads --json recall "build a CLI" --limit-threads 8 --context-window 6
   codex-threads --json projects list
   codex-threads --json projects recent --project /Users/me/Projects/sweatshop --limit 5
   codex-threads --json threads list --project /Users/me/Projects/sweatshop --order asc --limit 1
-  codex-threads --json threads search "build a CLI" --limit 20
+  codex-threads --json threads search "build a CLI" --limit 20 --include thread,events-summary
   codex-threads --json threads search "refactor index" --project /Users/me/Projects/sweatshop
   codex-threads --json threads resolve "tweet idea"
   codex-threads --json threads read <thread-id>
+  codex-threads --json threads timeline <thread-id> --around <message-id> --window 3
   codex-threads --json messages list --project /Users/me/Projects/sweatshop --role user --order asc --limit 1
-  codex-threads --json messages search "archive format" --project /Users/me/Projects/sweatshop
+  codex-threads --json messages list --thread <thread-id> --order asc --limit 200
+  codex-threads --json messages search "archive format" --project /Users/me/Projects/sweatshop --include thread,context,text
   codex-threads --json messages context <message-id> --before 2 --after 2
   codex-threads --json events read <thread-id> --limit 50
 ```
@@ -106,16 +138,18 @@ Examples:
 Shorthand of the most useful invocations:
 
 ```text
+codex-threads --json recall <query> [--project <slug-or-cwd>] [--limit-threads 8] [--context-window 6] [--include thread,context,text,events-summary] [--exclude-thread <id-or-uri>] [--exclude-current]
 codex-threads --json sync [--rebuild]
 codex-threads --json doctor
 codex-threads --json projects list [--limit 50]
 codex-threads --json projects recent --project <slug-or-cwd> [--limit 5]
 codex-threads --json threads list [--project <slug-or-cwd>] [--order asc|desc] [--limit 20]
-codex-threads --json threads search <query> [--project <slug-or-cwd>] [--limit 20]
+codex-threads --json threads search <query> [--project <slug-or-cwd>] [--limit 20] [--include thread,events-summary] [--exclude-thread <id-or-uri>]
 codex-threads --json threads resolve <query>
 codex-threads --json threads read <thread-id>
-codex-threads --json messages list [--project <slug-or-cwd>] [--role user|assistant] [--order asc|desc] [--limit 20]
-codex-threads --json messages search <query> [--project <slug-or-cwd>] [--limit 20]
+codex-threads --json threads timeline <thread-id> [--around <message-id>] [--window 3] [--cursor 0]
+codex-threads --json messages list [--project <slug-or-cwd>] [--thread <thread-id>] [--role user|assistant] [--order asc|desc] [--limit 20]
+codex-threads --json messages search <query> [--project <slug-or-cwd>] [--limit 20] [--include thread,context,text,events-summary] [--exclude-thread <id-or-uri>]
 codex-threads --json messages read <message-id>
 codex-threads --json messages context <message-id> [--before 2] [--after 2]
 codex-threads --json events read <thread-id> [--limit 50]
@@ -123,12 +157,34 @@ codex-threads --json index stats
 codex-threads --json debug paths
 ```
 
+## Agent-first examples
+
+Recover likely prior context in one call:
+
+```bash
+codex-threads --json recall "retry policy" --project /Users/me/Projects/sweatshop --limit-threads 8 --context-window 6 --include events-summary,text
+```
+
+If the active thread is known, exclude it:
+
+```bash
+codex-threads --json recall "retry policy" --exclude-thread codex://threads/<current-thread-id>
+```
+
+If a candidate looks right, drill into behavior rather than raw events first:
+
+```bash
+codex-threads --json threads timeline codex://threads/<thread-id> --around <message-id> --window 3
+```
+
+Use raw event reads only when timeline output is insufficient.
+
 ## Examples
 
 Find a past thread by topic:
 
 ```bash
-codex-threads --json threads search "build a CLI"
+codex-threads --json recall "build a CLI" --limit-threads 8 --context-window 6
 ```
 
 List recent projects, then narrow a search to one workspace:
@@ -241,6 +297,19 @@ codex-threads --json threads read <thread-id> | jq '.data.thread | {title, sourc
   `project_slug`, an exact `project_cwd`, or a unique substring of either.
   Zero matches return `not_found`; multiple matches return `ambiguous` with
   candidate slugs.
+- **Recall output is intentionally rich JSON.** It is organized by candidate
+  thread with `matched_messages[]`, `context_windows[]`, optional
+  `events_summary[]`, `score_breakdown`, `matched_fields`, `recency_rank`,
+  `ambiguity_reason`, `provenance`, and `suggested_next_commands[]`.
+- **Pagination and truncation are explicit.** Rich outputs can include
+  `cursor`, `next_cursor`, `truncated`, and `truncate_policy`; use these fields
+  to continue reading instead of guessing what was omitted.
+- **Index-health metadata is surfaced in envelopes.** Read/search/recall
+  responses may include `meta.sync_required`, `meta.index_last_sync_at`,
+  `meta.skipped_file_count`, and `meta.stale_index_possible`.
+- **Errors are agent-actionable.** Ambiguous and not-found errors may include
+  `candidate_ids`, `retry_with`, `normalized_input`, `not_found_scope`, and
+  `suggested_next_commands`.
 - **Subagent threads are classified, not dropped.** A JSONL file whose
   `session_meta.source` is a subagent object (e.g. `{"subagent": "..."}`)
   gets `default_scope = 0` and `source_kind = "subagent:<kind>"`. Search

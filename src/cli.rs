@@ -1,10 +1,11 @@
-use crate::envelope::Envelope;
+use crate::envelope::{Envelope, Meta};
 use crate::error::{AppError, ErrorCode};
 use crate::index;
 use crate::paths::ResolvedPaths;
 use clap::{ArgAction, Args, Parser, Subcommand};
 use serde::Serialize;
 use serde_json::json;
+use std::env;
 use std::fmt;
 
 #[derive(Debug, Parser)]
@@ -13,7 +14,7 @@ use std::fmt;
     version,
     about = "Query local Codex conversation archives with stable JSON.",
     long_about = "Query, search, resolve, and read local Codex thread archives with deterministic JSON, predictable errors, and agent-friendly subcommands.",
-    after_help = "Examples:\n  codex-threads --json sync\n  codex-threads --json doctor\n  codex-threads --json projects list\n  codex-threads --json projects recent --project /Users/me/Projects/sweatshop --limit 5\n  codex-threads --json threads list --project /Users/me/Projects/sweatshop --order asc --limit 1\n  codex-threads --json threads search \"build a CLI\" --limit 20\n  codex-threads --json threads search \"refactor index\" --project /Users/me/Projects/sweatshop\n  codex-threads --json threads resolve \"tweet idea\"\n  codex-threads --json threads read <thread-id>\n  codex-threads --json messages list --project /Users/me/Projects/sweatshop --role user --order asc --limit 1\n  codex-threads --json messages search \"archive format\" --project /Users/me/Projects/sweatshop\n  codex-threads --json messages context <message-id> --before 2 --after 2\n  codex-threads --json events read <thread-id> --limit 50"
+    after_help = "Examples:\n  codex-threads --json sync\n  codex-threads --json doctor\n  codex-threads --json recall \"build a CLI\" --limit-threads 8 --context-window 6\n  codex-threads --json projects list\n  codex-threads --json projects recent --project /Users/me/Projects/sweatshop --limit 5\n  codex-threads --json threads list --project /Users/me/Projects/sweatshop --order asc --limit 1\n  codex-threads --json threads search \"build a CLI\" --limit 20 --include thread,events-summary\n  codex-threads --json threads search \"refactor index\" --project /Users/me/Projects/sweatshop\n  codex-threads --json threads resolve \"tweet idea\"\n  codex-threads --json threads read <thread-id-or-uri>\n  codex-threads --json threads timeline <thread-id-or-uri> --around <message-id> --window 3\n  codex-threads --json messages list --project /Users/me/Projects/sweatshop --role user --order asc --limit 1\n  codex-threads --json messages list --thread <thread-id-or-uri> --order asc --limit 200\n  codex-threads --json messages search \"archive format\" --project /Users/me/Projects/sweatshop --include thread,context,text\n  codex-threads --json messages context <message-id> --before 2 --after 2\n  codex-threads --json events read <thread-id-or-uri> --limit 50"
 )]
 pub struct Cli {
     #[arg(long, global = true, action = ArgAction::SetTrue, help = "Emit machine-readable JSON to stdout")]
@@ -25,6 +26,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    #[command(about = "Recover prior context in one agent-oriented call")]
+    Recall(RecallArgs),
     #[command(about = "Refresh the local derived index from Codex archives")]
     Sync(SyncArgs),
     #[command(about = "Inspect archive discovery, index health, and sync readiness")]
@@ -73,6 +76,8 @@ enum ThreadCommand {
     Resolve(ResolveArgs),
     #[command(about = "Read one exact thread by stable thread id")]
     Read(ReadThreadArgs),
+    #[command(about = "Read an agent-oriented timeline for one thread")]
+    Timeline(TimelineArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -147,6 +152,16 @@ struct ThreadSearchArgs {
         help = "Filter by project slug, full cwd, or substring (matches one project)"
     )]
     project: Option<String>,
+    #[arg(
+        long,
+        value_delimiter = ',',
+        help = "Rich fields to include: thread,context,text,events-summary"
+    )]
+    include: Vec<String>,
+    #[arg(long, action = ArgAction::Append, help = "Exclude one thread id, URI, or rollout path")]
+    exclude_thread: Vec<String>,
+    #[arg(long, action = ArgAction::SetTrue, help = "Exclude the current thread from CODEX_THREAD_ID or CODEX_SESSION_ID")]
+    exclude_current: bool,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -218,6 +233,28 @@ struct MessageSearchArgs {
         help = "Filter by project slug, full cwd, or substring (matches one project)"
     )]
     project: Option<String>,
+    #[arg(
+        long,
+        value_delimiter = ',',
+        help = "Rich fields to include: thread,context,text,events-summary"
+    )]
+    include: Vec<String>,
+    #[arg(long, action = ArgAction::Append, help = "Exclude one thread id, URI, or rollout path")]
+    exclude_thread: Vec<String>,
+    #[arg(long, action = ArgAction::SetTrue, help = "Exclude the current thread from CODEX_THREAD_ID or CODEX_SESSION_ID")]
+    exclude_current: bool,
+    #[arg(
+        long,
+        default_value_t = 2,
+        help = "Context messages before/after each rich search hit"
+    )]
+    context_window: usize,
+    #[arg(
+        long,
+        default_value_t = 4000,
+        help = "Maximum bytes per included message text"
+    )]
+    max_text_bytes: usize,
 }
 
 #[derive(Debug, Args)]
@@ -241,6 +278,12 @@ struct MessageListArgs {
         help = "Filter by project slug, full cwd, or substring (matches one project)"
     )]
     project: Option<String>,
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        help = "Filter by one exact thread id, URI, or rollout path"
+    )]
+    thread: Option<String>,
     #[arg(long, value_enum, help = "Filter by exact message role")]
     role: Option<MessageRole>,
 }
@@ -293,6 +336,76 @@ struct ReadEventsArgs {
     limit: usize,
 }
 
+#[derive(Debug, Args)]
+struct RecallArgs {
+    #[arg(help = "Search query")]
+    query: String,
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        help = "Filter by project slug, full cwd, or substring"
+    )]
+    project: Option<String>,
+    #[arg(
+        long,
+        default_value_t = 8,
+        help = "Maximum thread candidates to return"
+    )]
+    limit_threads: usize,
+    #[arg(
+        long,
+        default_value_t = 6,
+        help = "Messages before/after each matched message"
+    )]
+    context_window: usize,
+    #[arg(long, default_value_t = 0, help = "Candidate cursor offset")]
+    cursor: usize,
+    #[arg(
+        long,
+        default_value_t = 4000,
+        help = "Maximum bytes per included message text"
+    )]
+    max_text_bytes: usize,
+    #[arg(
+        long,
+        default_value_t = 4000,
+        help = "Maximum bytes per included context message"
+    )]
+    max_context_bytes: usize,
+    #[arg(
+        long,
+        value_delimiter = ',',
+        help = "Rich fields to include: thread,context,text,events-summary"
+    )]
+    include: Vec<String>,
+    #[arg(long, action = ArgAction::Append, help = "Exclude one thread id, URI, or rollout path")]
+    exclude_thread: Vec<String>,
+    #[arg(long, action = ArgAction::SetTrue, help = "Exclude the current thread from CODEX_THREAD_ID or CODEX_SESSION_ID")]
+    exclude_current: bool,
+}
+
+#[derive(Debug, Args)]
+struct TimelineArgs {
+    #[arg(help = "Stable thread id, URI, or rollout path")]
+    thread_id: String,
+    #[arg(long, help = "Message id to center the timeline around")]
+    around: Option<String>,
+    #[arg(
+        long,
+        default_value_t = 3,
+        help = "Turn groups to include around the anchor"
+    )]
+    window: usize,
+    #[arg(long, default_value_t = 0, help = "Event cursor offset")]
+    cursor: usize,
+    #[arg(
+        long,
+        default_value_t = 4000,
+        help = "Maximum bytes per included text field"
+    )]
+    max_text_bytes: usize,
+}
+
 pub fn run() -> i32 {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -316,6 +429,30 @@ pub fn run() -> i32 {
 
 fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, Option<bool>)> {
     match cli.command {
+        Command::Recall(args) => {
+            let command = "recall";
+            let include = parse_include_options(&args.include)?;
+            let exclude_threads =
+                collect_excluded_threads(args.exclude_thread, args.exclude_current)?;
+            let options = index::RecallOptions {
+                query: args.query,
+                project: args.project,
+                limit_threads: args.limit_threads,
+                context_window: args.context_window,
+                cursor: args.cursor,
+                max_text_bytes: args.max_text_bytes,
+                max_context_bytes: args.max_context_bytes,
+                include,
+                exclude_threads,
+            };
+            match index::recall(paths, options) {
+                Ok((record, auto_sync)) => {
+                    emit_success_with_health(command, cli.json, record, Some(auto_sync), paths);
+                    Ok(0)
+                }
+                Err(error) => Err((command.to_string(), error, None)),
+            }
+        }
         Command::Sync(args) => {
             let command = "sync";
             match index::sync(paths, args.rebuild) {
@@ -400,18 +537,30 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
             }
             ThreadCommand::Search(args) => {
                 let command = "threads search";
-                match index::search_threads(paths, &args.query, args.limit, args.project.as_deref())
-                {
+                let include = parse_include_options(&args.include)?;
+                let exclude_threads =
+                    collect_excluded_threads(args.exclude_thread, args.exclude_current)?;
+                match index::search_threads(
+                    paths,
+                    &args.query,
+                    args.limit,
+                    args.project.as_deref(),
+                    &exclude_threads,
+                    &include,
+                ) {
                     Ok((items, auto_sync)) => {
-                        emit_success(
+                        emit_success_with_health(
                             command,
                             cli.json,
                             json!({
                                 "items": items,
                                 "limit": args.limit,
                                 "project": args.project,
+                                "include": args.include,
+                                "excluded_threads": exclude_threads,
                             }),
                             Some(auto_sync),
+                            paths,
                         );
                         Ok(0)
                     }
@@ -422,11 +571,12 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
                 let command = "threads resolve";
                 match index::resolve_thread(paths, &args.query) {
                     Ok((thread, auto_sync)) => {
-                        emit_success(
+                        emit_success_with_health(
                             command,
                             cli.json,
                             json!({ "thread": thread }),
                             Some(auto_sync),
+                            paths,
                         );
                         Ok(0)
                     }
@@ -437,11 +587,35 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
                 let command = "threads read";
                 match index::read_thread(paths, &args.thread_id) {
                     Ok((thread, auto_sync)) => {
-                        emit_success(
+                        emit_success_with_health(
                             command,
                             cli.json,
                             json!({ "thread": thread }),
                             Some(auto_sync),
+                            paths,
+                        );
+                        Ok(0)
+                    }
+                    Err(error) => Err((command.to_string(), error, None)),
+                }
+            }
+            ThreadCommand::Timeline(args) => {
+                let command = "threads timeline";
+                match index::timeline(
+                    paths,
+                    &args.thread_id,
+                    args.around.as_deref(),
+                    args.window,
+                    args.cursor,
+                    args.max_text_bytes,
+                ) {
+                    Ok((timeline, auto_sync)) => {
+                        emit_success_with_health(
+                            command,
+                            cli.json,
+                            timeline,
+                            Some(auto_sync),
+                            paths,
                         );
                         Ok(0)
                     }
@@ -456,21 +630,24 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
                     paths,
                     args.limit,
                     args.project.as_deref(),
+                    args.thread.as_deref(),
                     args.role.map(|role| role.to_string()),
                     matches!(args.order, SortOrder::Asc),
                 ) {
                     Ok((items, auto_sync)) => {
-                        emit_success(
+                        emit_success_with_health(
                             command,
                             cli.json,
                             json!({
                                 "items": items,
                                 "limit": args.limit,
                                 "project": args.project,
+                                "thread": args.thread,
                                 "order": args.order.to_string(),
                                 "role": args.role.map(|role| role.to_string()),
                             }),
                             Some(auto_sync),
+                            paths,
                         );
                         Ok(0)
                     }
@@ -479,22 +656,33 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
             }
             MessageCommand::Search(args) => {
                 let command = "messages search";
+                let include = parse_include_options(&args.include)?;
+                let exclude_threads =
+                    collect_excluded_threads(args.exclude_thread, args.exclude_current)?;
                 match index::search_messages(
                     paths,
                     &args.query,
                     args.limit,
                     args.project.as_deref(),
+                    &exclude_threads,
+                    &include,
+                    args.context_window,
+                    args.max_text_bytes,
                 ) {
                     Ok((items, auto_sync)) => {
-                        emit_success(
+                        emit_success_with_health(
                             command,
                             cli.json,
                             json!({
                                 "items": items,
                                 "limit": args.limit,
                                 "project": args.project,
+                                "include": args.include,
+                                "excluded_threads": exclude_threads,
+                                "context_window": args.context_window,
                             }),
                             Some(auto_sync),
+                            paths,
                         );
                         Ok(0)
                     }
@@ -505,11 +693,12 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
                 let command = "messages read";
                 match index::read_message(paths, &args.message_id) {
                     Ok((message, auto_sync)) => {
-                        emit_success(
+                        emit_success_with_health(
                             command,
                             cli.json,
                             json!({ "message": message }),
                             Some(auto_sync),
+                            paths,
                         );
                         Ok(0)
                     }
@@ -520,7 +709,7 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
                 let command = "messages context";
                 match index::message_context(paths, &args.message_id, args.before, args.after) {
                     Ok((context, auto_sync)) => {
-                        emit_success(
+                        emit_success_with_health(
                             command,
                             cli.json,
                             json!({
@@ -532,6 +721,7 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
                                 "requested_after": args.after,
                             }),
                             Some(auto_sync),
+                            paths,
                         );
                         Ok(0)
                     }
@@ -544,11 +734,12 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
                 let command = "events read";
                 match index::read_events(paths, &args.thread_id, args.limit) {
                     Ok((events, auto_sync)) => {
-                        emit_success(
+                        emit_success_with_health(
                             command,
                             cli.json,
                             json!({ "items": events, "limit": args.limit }),
                             Some(auto_sync),
+                            paths,
                         );
                         Ok(0)
                     }
@@ -590,6 +781,94 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
     }
 }
 
+fn parse_include_options(
+    raw: &[String],
+) -> Result<index::IncludeOptions, (String, AppError, Option<bool>)> {
+    let mut options = index::IncludeOptions::default();
+    for value in raw {
+        match value.as_str() {
+            "thread" => options.thread = true,
+            "context" => options.context = true,
+            "text" => options.text = true,
+            "events-summary" | "events_summary" => options.events_summary = true,
+            "" => {}
+            other => {
+                return Err((
+                    "parse include".to_string(),
+                    AppError::with_details(
+                        ErrorCode::UsageError,
+                        format!("unknown include value '{other}'"),
+                        json!({
+                            "retry_with": "--include thread,context,text,events-summary",
+                            "allowed_values": ["thread", "context", "text", "events-summary"]
+                        }),
+                    ),
+                    None,
+                ));
+            }
+        }
+    }
+    Ok(options)
+}
+
+fn collect_excluded_threads(
+    mut exclude_threads: Vec<String>,
+    exclude_current: bool,
+) -> Result<Vec<String>, (String, AppError, Option<bool>)> {
+    if exclude_current {
+        let current = env::var("CODEX_THREAD_ID")
+            .or_else(|_| env::var("CODEX_SESSION_ID"))
+            .ok()
+            .and_then(|value| index::normalize_thread_reference(&value));
+        let Some(current) = current else {
+            return Err((
+                "exclude current".to_string(),
+                AppError::with_details(
+                    ErrorCode::UsageError,
+                    "--exclude-current requires CODEX_THREAD_ID or CODEX_SESSION_ID",
+                    json!({
+                        "retry_with": "--exclude-thread <thread-id>",
+                        "suggested_next_commands": [
+                            {
+                                "command": "recall",
+                                "args": ["<query>", "--exclude-thread", "<thread-id>"]
+                            }
+                        ]
+                    }),
+                ),
+                None,
+            ));
+        };
+        exclude_threads.push(current);
+    }
+    Ok(exclude_threads)
+}
+
+fn emit_success_with_health<T: Serialize>(
+    command: &str,
+    json_mode: bool,
+    data: T,
+    auto_sync: Option<bool>,
+    paths: &ResolvedPaths,
+) {
+    if json_mode {
+        let mut meta = Meta::basic(auto_sync);
+        if let Ok(health) = index::index_health(paths) {
+            meta.sync_required = health.sync_required;
+            meta.index_last_sync_at = health.index_last_sync_at;
+            meta.skipped_file_count = health.skipped_file_count;
+            meta.stale_index_possible = Some(health.stale_index_possible);
+        }
+        let envelope = Envelope::success_with_meta(command, data, meta);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&envelope).expect("envelope serialization must succeed")
+        );
+    } else {
+        emit_text_success(command, data);
+    }
+}
+
 fn emit_success<T: Serialize>(command: &str, json_mode: bool, data: T, auto_sync: Option<bool>) {
     if json_mode {
         let envelope = Envelope::success(command, data, auto_sync);
@@ -611,7 +890,8 @@ fn emit_text_success<T: Serialize>(command: &str, data: T) {
             );
         }
         "projects list" | "projects recent" | "threads list" | "threads search"
-        | "messages list" | "messages search" | "messages context" | "events read" => {
+        | "messages list" | "messages search" | "messages context" | "events read" | "recall"
+        | "threads timeline" => {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&data).expect("text serialization must succeed")
