@@ -1,336 +1,194 @@
 ---
 name: recall-codex-threads
 description: >-
-  List, search, resolve, and read past Codex conversation threads from local
-  ~/.codex/sessions/ and ~/.codex/archived_sessions/ archives via the
-  `codex-threads` CLI. Use whenever you want to find an earlier Codex session
-  by topic, recover decisions made in prior threads, or mine successful past
-  work for reusable patterns. Returns stable JSON with `--json`. Read-only
-  over the source archives.
+  Recover prior Codex conversations from local ~/.codex session archives with
+  the `codex-threads` CLI. Use when you need to find an earlier thread by
+  topic, recover decisions, inspect tool usage, quote a message, or mine past
+  work for reusable context. Prefer the high-level `recall` command first.
+  Always use `--json`; source archives are read-only.
 ---
 
 # recall-codex-threads
 
-`codex-threads` is a local CLI that indexes `~/.codex/sessions/**/*.jsonl` and
-`~/.codex/archived_sessions/**/*.jsonl` into a SQLite + FTS5 derived index and
-exposes precise read/search/list commands with a deterministic JSON envelope.
-Use it to find prior conversations by topic, to look up exactly what was
-decided in a past thread, or to mine old sessions for reusable patterns —
-without loading raw transcripts into context.
+`codex-threads` indexes `~/.codex/sessions/**/*.jsonl` and
+`~/.codex/archived_sessions/**/*.jsonl` into a derived SQLite + FTS5 index. It
+is an agent API: optimize for stable JSON, exact ids, context recovery, and
+next commands rather than human-readable transcript browsing.
 
-## When to use
+## When To Use
 
-- User says "find that Codex thread where we…", "what did we decide about…",
-  "remember the Codex session from last week about…", "show me past work on…",
-  "recall the conversation about…"
-- Before resuming work on a topic, to recover context from a prior Codex session
-- To quote a specific past message by exact id
-- To inspect the full event stream of one past thread
-- To inspect whether the local archive roots and derived index are healthy before a recall task
-- To pull the most recent threads from one derived project or fetch just the neighboring messages around a hit
+- The user asks to find, recall, or inspect a prior Codex thread.
+- You need the history behind a decision before resuming related work.
+- You need exact evidence from a past thread: `thread_id`, `message_id`,
+  source path, tool call, command output, or neighboring context.
+- You need to check whether local Codex archives and the derived index are
+  healthy before a recall task.
 
-## Core conventions
+## Default Workflow
 
-- **Always pass `--json`** unless a human-readable dump is actually wanted.
-  Every read/search/list returns a stable envelope:
-  `{ schema_version, command, ok, data, meta, error }`.
-- **Prefer `recall` first for agent work.** When the user asks to find prior
-  context by topic, start with one rich, thread-deduped call instead of manually
-  chaining `doctor -> search -> context -> read`:
+1. Start with `recall` for topic lookup:
 
-  ```bash
-  codex-threads --json recall "<query>" --limit-threads 8 --context-window 6 --include events-summary,text
-  ```
+   ```bash
+   codex-threads --json recall "<query>" --limit-threads 8 --context-window 6 --include events-summary,text
+   ```
 
-  Use `--project <cwd-or-slug>` when the workspace is known. Use
-  `--exclude-thread <id-or-uri>` or `--exclude-current` to keep the current
-  investigation thread out of the candidate set.
-- **IDs are stable.** `thread_id` is the session UUID parsed from the JSONL
-  filename. `message_id` is `{thread_id}:m:{ordinal}`. `event_id` is
-  `{thread_id}:e:{ordinal}`. Ordinals are assigned in on-disk order during
-  parsing and are stable across syncs of the same underlying file.
-- **Thread references are normalized.** Exact thread commands accept bare
-  UUIDs, `codex://threads/<uuid>`, rollout JSONL paths, and rollout filenames.
-  Message commands accept stable message ids and URI-prefixed message ids where
-  applicable.
-- **Use rich includes when reducing round trips matters.** `threads search` and
-  `messages search` support `--include thread,context,text,events-summary`.
-  This keeps default output small but lets agents request thread metadata,
-  nearby context, full text, and tool-call summaries in one call.
-- **Use `threads timeline` for behavioral debugging.** When the question is
-  "what happened in this thread?", call:
+2. Add project and current-thread filters when available:
 
-  ```bash
-  codex-threads --json threads timeline <thread-id-or-uri> --around <message-id> --window 3
-  ```
+   ```bash
+   codex-threads --json recall "<query>" --project <cwd-or-slug> --exclude-current
+   codex-threads --json recall "<query>" --exclude-thread codex://threads/<thread-id>
+   ```
 
-  Timeline output groups user prompts, assistant messages, function/tool calls,
-  outputs, exit codes, durations, and error classifications where possible.
-- **Exit codes are stable.** `0` ok, `2` usage error, `3` archive not found,
-  `4` index missing, `5` not found, `6` ambiguous, `7` sync failed.
-- **Default scope excludes subagents.** Search results are always filtered to
-  `default_scope = 1`, which hides threads whose `session_meta.source` is a
-  subagent spawn (e.g. `subagent:...`) or a non-string object source. List
-  commands (`threads list`, `messages list`) use the same default scope.
-  Read commands (`threads read`, `messages read`, `events read`) work on any
-  indexed thread regardless of scope, as long as you already know the id.
-- **Lazy auto-sync.** Read, search, and list commands sync the index
-  automatically when stale. Explicit `sync` is only needed before measuring
-  `index stats`.
-- **Chronological listing is first-class.** `threads list` orders by
-  `started_at` with `updated_at` fallback and stable `thread_id` tiebreaks.
-  `messages list` orders by `timestamp`, then `thread_id`, then message
-  ordinal, and supports `--role user|assistant` for first/last message
-  queries inside a derived project.
-- **Concurrency-safe reads.** If another `codex-threads` process holds the
-  SQLite write lock, read commands fall back to the existing index instead
-  of failing.
+   `--exclude-current` uses `CODEX_THREAD_ID` or `CODEX_SESSION_ID`. If neither
+   is set, use `--exclude-thread <thread-ref>` explicitly.
 
-## Command surface
+3. Follow `suggested_next_commands[]` from the JSON when present. If the
+   candidate looks right and you need behavior, use timeline before raw events:
 
-```text
-Query, search, resolve, and read local Codex thread archives with deterministic JSON, predictable
-errors, and agent-friendly subcommands.
+   ```bash
+   codex-threads --json threads timeline <thread-ref> --around <message-id> --window 3
+   ```
 
-Usage: codex-threads [OPTIONS] <COMMAND>
+4. Use exact reads only after you have a target id:
 
-Commands:
-  recall    Recover prior context in one agent-oriented call
-  sync      Refresh the local derived index from Codex archives
-  doctor    Inspect archive discovery, index health, and sync readiness
-  projects  List indexed projects
-  threads   List, search, resolve, and read normalized threads
-  messages  List, search, read, and contextualize normalized messages
-  events    Read normalized event streams for a thread
-  index     Inspect index statistics
-  debug     Show resolved archive and index paths
-  help      Print this message or the help of the given subcommand(s)
+   ```bash
+   codex-threads --json threads read <thread-ref>
+   codex-threads --json messages context <message-id> --before 2 --after 2
+   codex-threads --json events read <thread-ref> --limit 50
+   ```
 
-Options:
-      --json
-          Emit machine-readable JSON to stdout
+5. If the index looks stale, locked, or unexpectedly sparse, inspect health:
 
-  -h, --help
-          Print help (see a summary with '-h')
+   ```bash
+   codex-threads --json doctor
+   codex-threads --json index stats
+   codex-threads --json debug paths
+   ```
 
-  -V, --version
-          Print version
+## Core Rules
 
-Examples:
-  codex-threads --json sync
-  codex-threads --json doctor
-  codex-threads --json recall "build a CLI" --limit-threads 8 --context-window 6
-  codex-threads --json projects list
-  codex-threads --json projects recent --project /Users/me/Projects/sweatshop --limit 5
-  codex-threads --json threads list --project /Users/me/Projects/sweatshop --order asc --limit 1
-  codex-threads --json threads search "build a CLI" --limit 20 --include thread,events-summary
-  codex-threads --json threads search "refactor index" --project /Users/me/Projects/sweatshop
-  codex-threads --json threads resolve "tweet idea"
-  codex-threads --json threads read <thread-id>
-  codex-threads --json threads timeline <thread-id> --around <message-id> --window 3
-  codex-threads --json messages list --project /Users/me/Projects/sweatshop --role user --order asc --limit 1
-  codex-threads --json messages list --thread <thread-id> --order asc --limit 200
-  codex-threads --json messages search "archive format" --project /Users/me/Projects/sweatshop --include thread,context,text
-  codex-threads --json messages context <message-id> --before 2 --after 2
-  codex-threads --json events read <thread-id> --limit 50
-```
+- Always pass `--json` unless the user explicitly wants a human dump. JSON
+  responses use the envelope `{ schema_version, command, ok, data, meta, error }`.
+- Prefer `recall` over manually chaining `doctor -> search -> context -> read`.
+  Drop down to lower-level commands only when recall output is too broad,
+  ambiguous, or already gave you the exact drill-down command.
+- Keep source archives read-only. `sync` writes only to the derived index under
+  `$CODEX_HOME/codex-threads/index.sqlite`.
+- Do not rely on titles alone. Use matched messages, context windows,
+  timestamps, project metadata, and source paths before concluding a thread is
+  the right one.
+- Do not include the active investigation thread in recall results when it can
+  pollute ranking. Use `--exclude-current` or `--exclude-thread`.
 
-Shorthand of the most useful invocations:
+## References And IDs
+
+- `thread_id` is the session UUID from the JSONL filename.
+- `message_id` is `{thread_id}:m:{ordinal}`.
+- `event_id` is `{thread_id}:e:{ordinal}`.
+- Exact thread commands accept these thread references:
+  - bare UUID
+  - `codex://threads/<uuid>`
+  - rollout JSONL path
+  - rollout JSONL filename
+- Message commands accept stable message ids. When an error includes
+  `normalized_input`, use that value in the next exact command.
+
+## Primary Commands
+
+Use `codex-threads <subcommand> --help` for the complete current CLI surface.
+These are the command shapes most useful to agents:
 
 ```text
-codex-threads --json recall <query> [--project <slug-or-cwd>] [--limit-threads 8] [--context-window 6] [--include thread,context,text,events-summary] [--exclude-thread <id-or-uri>] [--exclude-current]
-codex-threads --json sync [--rebuild]
-codex-threads --json doctor
-codex-threads --json projects list [--limit 50]
-codex-threads --json projects recent --project <slug-or-cwd> [--limit 5]
-codex-threads --json threads list [--project <slug-or-cwd>] [--order asc|desc] [--limit 20]
-codex-threads --json threads search <query> [--project <slug-or-cwd>] [--limit 20] [--include thread,events-summary] [--exclude-thread <id-or-uri>]
+codex-threads --json recall <query> [--project <cwd-or-slug>] [--limit-threads 8] [--context-window 6] [--include thread,context,text,events-summary] [--exclude-thread <thread-ref>] [--exclude-current]
+codex-threads --json threads search <query> [--project <cwd-or-slug>] [--limit 20] [--include thread,events-summary] [--exclude-thread <thread-ref>] [--exclude-current]
+codex-threads --json messages search <query> [--project <cwd-or-slug>] [--limit 20] [--include thread,context,text,events-summary] [--context-window 2] [--exclude-thread <thread-ref>] [--exclude-current]
 codex-threads --json threads resolve <query>
-codex-threads --json threads read <thread-id>
-codex-threads --json threads timeline <thread-id> [--around <message-id>] [--window 3] [--cursor 0]
-codex-threads --json messages list [--project <slug-or-cwd>] [--thread <thread-id>] [--role user|assistant] [--order asc|desc] [--limit 20]
-codex-threads --json messages search <query> [--project <slug-or-cwd>] [--limit 20] [--include thread,context,text,events-summary] [--exclude-thread <id-or-uri>]
+codex-threads --json threads read <thread-ref>
+codex-threads --json threads timeline <thread-ref> [--around <message-id>] [--window 3] [--cursor 0]
+codex-threads --json messages list [--project <cwd-or-slug>] [--thread <thread-ref>] [--role user|assistant] [--order asc|desc] [--limit 20]
 codex-threads --json messages read <message-id>
 codex-threads --json messages context <message-id> [--before 2] [--after 2]
-codex-threads --json events read <thread-id> [--limit 50]
-codex-threads --json index stats
-codex-threads --json debug paths
-```
-
-## Agent-first examples
-
-Recover likely prior context in one call:
-
-```bash
-codex-threads --json recall "retry policy" --project /Users/me/Projects/sweatshop --limit-threads 8 --context-window 6 --include events-summary,text
-```
-
-If the active thread is known, exclude it:
-
-```bash
-codex-threads --json recall "retry policy" --exclude-thread codex://threads/<current-thread-id>
-```
-
-If a candidate looks right, drill into behavior rather than raw events first:
-
-```bash
-codex-threads --json threads timeline codex://threads/<thread-id> --around <message-id> --window 3
-```
-
-Use raw event reads only when timeline output is insufficient.
-
-## Examples
-
-Find a past thread by topic:
-
-```bash
-codex-threads --json recall "build a CLI" --limit-threads 8 --context-window 6
-```
-
-List recent projects, then narrow a search to one workspace:
-
-```bash
-codex-threads --json projects list
-codex-threads --json threads search "retry policy" --project /Users/me/Projects/sweatshop
-```
-
-Ask "what happened most recently in this project?" without remembering thread ordering flags:
-
-```bash
-codex-threads --json projects recent --project /Users/me/Projects/sweatshop --limit 5
-```
-
-Find the first user message in one derived project:
-
-```bash
-codex-threads --json messages list --project /Users/me/Projects/sweatshop --role user --order asc --limit 1
-```
-
-List threads in one project oldest-first:
-
-```bash
-codex-threads --json threads list --project /Users/me/Projects/sweatshop --order asc --limit 20
-```
-
-Read the full normalized record for one thread:
-
-```bash
-codex-threads --json threads read 8069f1c6-8305-4f3d-bc31-6ec5230f8921
-```
-
-Resolve a fuzzy reference. On a single hit the thread comes back; on multiple
-matches, exit code `6` is returned with a `candidates` array in `error.details`:
-
-```bash
-codex-threads --json threads resolve "design doctrine"
-```
-
-Find a specific message across all threads, then read it exactly:
-
-```bash
-codex-threads --json messages search "retry policy" --limit 5
-codex-threads --json messages read 8069f1c6-8305-4f3d-bc31-6ec5230f8921:m:42
-```
-
-After finding a message hit, pull just the nearby messages:
-
-```bash
-codex-threads --json messages context 8069f1c6-8305-4f3d-bc31-6ec5230f8921:m:42 --before 2 --after 2
-```
-
-Walk the raw event stream for one thread (full record payloads, byte-accurate):
-
-```bash
-codex-threads --json events read 8069f1c6-8305-4f3d-bc31-6ec5230f8921 --limit 50
-```
-
-Inspect index health and source paths:
-
-```bash
+codex-threads --json events read <thread-ref> [--limit 50]
+codex-threads --json projects list [--limit 50]
+codex-threads --json projects recent --project <cwd-or-slug> [--limit 5]
 codex-threads --json doctor
-codex-threads --json index stats
-codex-threads --json debug paths
 ```
 
-When a large rebuild is running, poll `doctor` again; it now exposes
-`data.sync.progress` with phase, processed work items, and percent complete.
+## Rich Output Knobs
 
-## Composing with jq
+- `--include thread` adds richer thread metadata such as title, cwd, archived
+  status, and source path.
+- `--include context` adds neighboring messages around search hits.
+- `--include text` includes full text fields up to `--max-text-bytes`.
+- `--include events-summary` adds compact tool/function call summaries.
+- `--context-window`, `--max-text-bytes`, `--max-context-bytes`, and `--cursor`
+  bound large outputs. Continue from `next_cursor` when present.
+- `--project` accepts a project slug, exact cwd, or unique substring of either.
+  Ambiguous project filters return candidates instead of guessing.
 
-Search hits return small records — pipe through `jq` to grab just what you need:
+## Output Contract
+
+`recall` returns thread-deduped candidates. Read these fields first:
+
+- `data.candidates[].thread`: metadata for the candidate thread.
+- `matched_messages[]`: messages that matched the query.
+- `context_windows[]`: nearby conversation context.
+- `events_summary[]`: compact tool calls, commands, cwd, exit status, duration,
+  output snippets, and error classifications when requested.
+- `score`, `score_breakdown`, `matched_fields`, `recency_rank`,
+  `project_match`, and `ambiguity_reason`: deterministic ranking evidence.
+- `suggested_next_commands[]`: preferred exact follow-up commands.
+- `cursor`, `next_cursor`, `truncated`, and `truncate_policy`: pagination and
+  truncation state.
+
+Read envelope metadata too:
+
+- `meta.auto_sync_performed`
+- `meta.sync_required`
+- `meta.index_last_sync_at`
+- `meta.skipped_file_count`
+- `meta.stale_index_possible`
+
+Ambiguous and not-found errors are actionable. Inspect `error.details` for
+`candidate_ids`, `retry_with`, `normalized_input`, `not_found_scope`, and
+`suggested_next_commands`.
+
+## Useful JQ Snippets
 
 ```bash
-# Get the top thread id for a query
-codex-threads --json threads search "rework plan" --limit 1 | jq -r '.data.items[0].thread_id'
+# Candidate ids and ranking evidence from recall.
+codex-threads --json recall "retry policy" --limit-threads 5 |
+  jq '.data.candidates[] | {thread_id: .thread.thread_id, score, matched_fields, recency_rank}'
 
-# Get all message ids that match a phrase
-codex-threads --json messages search "sandbox policy" --limit 20 | jq -r '.data.items[].message_id'
+# Suggested exact follow-up commands.
+codex-threads --json recall "schema update" --limit-threads 3 |
+  jq -r '.data.candidates[].suggested_next_commands[]?.command'
 
-# Search only within one derived project
-codex-threads --json threads search "rework plan" --project /Users/me/Projects/sweatshop | jq '.data.items[] | {thread_id, project_slug}'
+# Top message hits with neighboring context.
+codex-threads --json messages search "sandbox policy" --include thread,context --limit 5 |
+  jq '.data.items[] | {message_id, thread_id, thread_title, context}'
 
-# Get the earliest user message in one derived project
-codex-threads --json messages list --project /Users/me/Projects/sweatshop --role user --order asc --limit 1 | jq '.data.items[0] | {message_id, thread_id, text}'
-
-# Get the title, source_kind, and cwd for a thread you already know
-codex-threads --json threads read <thread-id> | jq '.data.thread | {title, source_kind, cwd}'
+# Earliest user message in a workspace.
+codex-threads --json messages list --project /Users/me/Projects/sweatshop --role user --order asc --limit 1 |
+  jq '.data.items[0] | {message_id, thread_id, text}'
 ```
 
-## Things worth knowing
+## Operational Details
 
-- **Thread ids come from filenames.** Each session JSONL file is named after
-  its session UUID; `thread_id` is the last 36 characters of the filename
-  stem. Both live sessions and `archived_sessions/**` are indexed, and the
-  `archived` boolean on a thread record tells them apart.
-- **Titles come from `session_index.jsonl`.** Codex maintains a top-level
-  `~/.codex/session_index.jsonl` with `{id, thread_name, updated_at}` rows.
-  The indexer prefers `thread_name` from that file; if a session has no
-  matching row, it falls back to a snippet of the first user message, and
-  finally to the session UUID itself.
-- **Projects are derived from `cwd`, not archive paths.** Codex stores
-  sessions under date-based `sessions/` and `archived_sessions/` trees, so
-  `codex-threads` derives `project_cwd` from `session_meta.payload.cwd`
-  (falling back to the first primary `turn_context.payload.cwd`) and turns it
-  into a stable, collision-free `project_slug` using an escaped encoding of
-  the normalized `cwd`.
-- **Project filters resolve like Claude's.** `--project` accepts an exact
-  `project_slug`, an exact `project_cwd`, or a unique substring of either.
-  Zero matches return `not_found`; multiple matches return `ambiguous` with
-  candidate slugs.
-- **Recall output is intentionally rich JSON.** It is organized by candidate
-  thread with `matched_messages[]`, `context_windows[]`, optional
-  `events_summary[]`, `score_breakdown`, `matched_fields`, `recency_rank`,
-  `ambiguity_reason`, `provenance`, and `suggested_next_commands[]`.
-- **Pagination and truncation are explicit.** Rich outputs can include
-  `cursor`, `next_cursor`, `truncated`, and `truncate_policy`; use these fields
-  to continue reading instead of guessing what was omitted.
-- **Index-health metadata is surfaced in envelopes.** Read/search/recall
-  responses may include `meta.sync_required`, `meta.index_last_sync_at`,
-  `meta.skipped_file_count`, and `meta.stale_index_possible`.
-- **Errors are agent-actionable.** Ambiguous and not-found errors may include
-  `candidate_ids`, `retry_with`, `normalized_input`, `not_found_scope`, and
-  `suggested_next_commands`.
-- **Subagent threads are classified, not dropped.** A JSONL file whose
-  `session_meta.source` is a subagent object (e.g. `{"subagent": "..."}`)
-  gets `default_scope = 0` and `source_kind = "subagent:<kind>"`. Search
-  hides these by default; reads still work on them if you know the id.
-- **Foreign `session_meta` rows signal nested subagents.** When a JSONL file
-  contains `session_meta` records whose `payload.id` does not match the
-  file's own thread id, the parser marks `has_subagents = true` and may
-  narrow message/event capture to the most recent turn block
-  (`turn_context` / `task_started`) instead of the full file.
-- **Messages are extracted from two record types.** `event_msg` with payload
-  type `user_message` or `agent_message` produces user/assistant messages
-  directly. `response_item` records of type `message` with role `assistant`
-  also produce assistant messages, with text pulled from `content[].text`
-  entries. Other record types are indexed as events but not as messages.
-- **Events store byte offsets, not payloads.** The `events` table records
-  `file_path`, `byte_start`, and `byte_len` for each line. `events read`
-  rehydrates payloads by seeking into the source JSONL file — that's why
-  source archives must remain on disk and unmodified.
-- **Source archives are read-only.** The derived index lives at
-  `$CODEX_HOME/codex-threads/index.sqlite` (default
-  `~/.codex/codex-threads/index.sqlite`). `sync` only writes to the derived
-  index, never to `sessions/` or `archived_sessions/`.
-- **`sync --rebuild`** drops and recreates the derived index from scratch.
-  Use it if you suspect index corruption or want to pick up a schema change.
+- Default scope excludes subagent threads from recall/search/list results.
+  Exact reads still work for any indexed thread when you already know the id.
+- Projects are derived from `session_meta.payload.cwd`, falling back to the
+  first primary `turn_context.payload.cwd`. Archive paths are not project ids.
+- Titles come from `~/.codex/session_index.jsonl` when available, then fall
+  back to the first user message, then the UUID.
+- Read/search/list/recall commands lazily auto-sync when the index is stale.
+  If another process holds the SQLite write lock, reads fall back to the
+  existing index rather than failing.
+- Events store source byte offsets, not duplicated payload blobs. `events read`
+  rehydrates payloads from the JSONL file, so source archives must remain on
+  disk and unmodified.
+- Use `sync --rebuild` only when you suspect derived-index corruption or need
+  to pick up a schema change. During a long rebuild, poll `doctor` and inspect
+  `data.sync.progress`.
+- Stable exit codes: `0` ok, `2` usage error, `3` archive not found,
+  `4` index missing, `5` not found, `6` ambiguous, `7` sync failed.
