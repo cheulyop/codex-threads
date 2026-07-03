@@ -3,7 +3,7 @@ name = "codex-threads"
 version = "0.1.1"
 edition = "2024"
 license = "MIT"
-description = "Query local Codex session archives and selected live app-server thread metadata with deterministic JSON, predictable errors, and agent-friendly subcommands."
+description = "Query local Codex session archives and selected live app-server thread operations with deterministic JSON, predictable errors, and agent-friendly subcommands."
 repository = "https://github.com/0xmrwn/codex-threads"
 readme = "README.md"
 

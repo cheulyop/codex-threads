@@ -91,6 +91,14 @@ while IFS= read -r line; do
       printf '%s\n' '{{"id":1,"result":{{"thread":{{"id":"live-thread-1","sessionId":"live-thread-1","forkedFromId":null,"parentThreadId":null,"preview":"Live preview","ephemeral":false,"modelProvider":"openai","createdAt":1780000000,"updatedAt":1780000100,"recencyAt":1780000100,"status":"notLoaded","path":"/tmp/live.jsonl","cwd":"/tmp/project","cliVersion":"0.1.0","source":"appServer","threadSource":null,"agentNickname":null,"agentRole":null,"gitInfo":null,"name":"Live thread","turns":[{{"id":"turn-1","items":[],"itemsView":"full","status":"completed","error":null,"startedAt":1780000001,"completedAt":1780000002,"durationMs":1000}}]}}}}}}'
       exit 0
       ;;
+    *'"method":"turn/start"'*)
+      if [ "$mode" != "send" ]; then
+        printf '%s\n' '{{"id":1,"error":{{"code":-32000,"message":"unexpected turn start"}}}}'
+        exit 0
+      fi
+      printf '%s\n' '{{"id":1,"result":{{"turn":{{"id":"turn-send-1","items":[],"itemsView":"full","status":"running","error":null,"startedAt":1780000200,"completedAt":null,"durationMs":null}}}}}}'
+      exit 0
+      ;;
   esac
 done
 "#
@@ -587,6 +595,104 @@ fn live_threads_read_uses_app_server_thread_read() {
     assert_eq!(log[2]["method"], "thread/read");
     assert_eq!(log[2]["params"]["threadId"], "live-thread-1");
     assert_eq!(log[2]["params"]["includeTurns"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn live_messages_send_requires_yes_before_spawning_app_server() {
+    let temp = copied_fixture_home();
+    let codex_bin = fake_app_server(&temp, "send");
+    let log_path = temp.path().join("fake-app-server-send-without-yes.log");
+
+    let output = bin(&temp)
+        .env("FAKE_APP_SERVER_LOG", &log_path)
+        .args([
+            "--json",
+            "live",
+            "--codex-bin",
+            codex_bin.to_str().expect("utf8 fake path"),
+            "messages",
+            "send",
+            "--thread",
+            "live-thread-1",
+            "--text",
+            "Hello from CLI",
+        ])
+        .output()
+        .expect("live send without yes output");
+    let status = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let json = serde_json::from_str::<Value>(&stdout).expect("json stdout");
+
+    assert_eq!(status, 2);
+    assert_eq!(json["ok"], false);
+    assert_eq!(json["command"], "live messages send");
+    assert_eq!(json["error"]["code"], "usage_error");
+    assert_eq!(json["error"]["details"]["retry_with"], "--yes");
+    assert!(
+        !log_path.exists(),
+        "app-server should not be spawned until --yes is present"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn live_messages_send_detach_uses_app_server_turn_start() {
+    let temp = copied_fixture_home();
+    let codex_bin = fake_app_server(&temp, "send");
+    let log_path = temp.path().join("fake-app-server-send.log");
+
+    let output = bin(&temp)
+        .env("FAKE_APP_SERVER_LOG", &log_path)
+        .args([
+            "--json",
+            "live",
+            "--codex-bin",
+            codex_bin.to_str().expect("utf8 fake path"),
+            "messages",
+            "send",
+            "--thread",
+            "live-thread-1",
+            "--text",
+            "Hello from CLI",
+            "--client-user-message-id",
+            "client-msg-1",
+            "--detach",
+            "--yes",
+        ])
+        .output()
+        .expect("live send output");
+    let status = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let json = serde_json::from_str::<Value>(&stdout).expect("json stdout");
+
+    assert_eq!(status, 0);
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["command"], "live messages send");
+    assert_eq!(json["data"]["backend"], "app_server");
+    assert_eq!(json["data"]["transport"], "stdio_spawn");
+    assert_eq!(json["data"]["thread_id"], "live-thread-1");
+    assert_eq!(json["data"]["turn_id"], "turn-send-1");
+    assert_eq!(json["data"]["client_user_message_id"], "client-msg-1");
+    assert_eq!(json["data"]["submitted"], true);
+    assert_eq!(json["data"]["mode"], "detach");
+    assert_eq!(json["data"]["turn"]["id"], "turn-send-1");
+
+    let log = read_fake_app_server_log(&log_path);
+    assert_eq!(log[0]["method"], "initialize");
+    assert_eq!(log[1]["method"], "initialized");
+    assert_eq!(log[2]["method"], "turn/start");
+    assert_eq!(log[2]["params"]["threadId"], "live-thread-1");
+    assert_eq!(log[2]["params"]["clientUserMessageId"], "client-msg-1");
+    assert_eq!(log[2]["params"]["input"][0]["type"], "text");
+    assert_eq!(log[2]["params"]["input"][0]["text"], "Hello from CLI");
+    assert_eq!(
+        log[2]["params"]["input"][0]["text_elements"]
+            .as_array()
+            .expect("text_elements array")
+            .len(),
+        0
+    );
 }
 
 #[test]
