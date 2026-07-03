@@ -1,6 +1,6 @@
 # codex-threads
 
-`codex-threads` is a local CLI for querying Codex session archives with stable JSON, predictable errors, and minimal noise.
+`codex-threads` is a local CLI for querying Codex session archives and selected live app-server thread metadata with stable JSON, predictable errors, and minimal noise.
 
 It is designed for repeated agent use against local `~/.codex` data, not as a hosted service or GUI.
 
@@ -18,6 +18,7 @@ It is designed for repeated agent use against local `~/.codex` data, not as a ho
 - Adds project-scoped "recent threads" and message-context reads for faster recall
 - Adds rich search includes, URI normalization, current-thread exclusion, and
   turn/tool-call timeline reads for agent workflows
+- Adds read-only `live threads list/read` commands backed by `codex app-server`
 - Supports exact reads by stable ids after discovery/search
 - Keeps machine-readable output stable with `--json`
 
@@ -84,6 +85,8 @@ codex-threads --json messages search "archive format" --project /Users/me/Projec
 codex-threads --json messages read <message-id>
 codex-threads --json messages context <message-id> --before 2 --after 2
 codex-threads --json events read <thread-id> --limit 50
+codex-threads --json live threads list --limit 5
+codex-threads --json live threads read <thread-id> --include-turns
 codex-threads --json index stats
 codex-threads --json debug paths
 ```
@@ -110,6 +113,8 @@ codex-threads --json debug paths
 - Ambiguous and not-found errors include agent-actionable details such as `candidate_ids`, `retry_with`, `normalized_input`, and `suggested_next_commands` where applicable
 - `doctor` is intentionally read-only: it reports archive discovery, index state, and whether a sync is needed without mutating the derived index
 - `doctor` also exposes live `sync.progress` when a long-running rebuild is in flight, so you can poll one command instead of guessing whether the indexer is still moving
+- `live` commands spawn `codex app-server --stdio`, perform the app-server JSON-RPC initialize handshake, and call app-server APIs without reading or writing the archive index
+- `live threads list/read` are read-only. Creating threads, sending messages, and delegation are not implemented in this archive CLI yet
 
 ## Agent-First Recall
 
