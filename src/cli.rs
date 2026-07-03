@@ -14,9 +14,9 @@ use std::time::Duration;
 #[command(
     name = "codex-threads",
     version,
-    about = "Query local Codex archives and live app-server thread metadata with stable JSON.",
-    long_about = "Query, search, resolve, and read local Codex thread archives plus selected live app-server thread metadata with deterministic JSON, predictable errors, and agent-friendly subcommands.",
-    after_help = "Examples:\n  codex-threads --json sync\n  codex-threads --json doctor\n  codex-threads --json recall \"build a CLI\" --limit-threads 8 --context-window 6\n  codex-threads --json projects list\n  codex-threads --json projects recent --project /Users/me/Projects/sweatshop --limit 5\n  codex-threads --json threads list --project /Users/me/Projects/sweatshop --order asc --limit 1\n  codex-threads --json threads search \"build a CLI\" --limit 20 --include thread,events-summary\n  codex-threads --json threads search \"refactor index\" --project /Users/me/Projects/sweatshop\n  codex-threads --json threads resolve \"tweet idea\"\n  codex-threads --json threads read <thread-id-or-uri>\n  codex-threads --json threads timeline <thread-id-or-uri> --around <message-id> --window 3\n  codex-threads --json messages list --project /Users/me/Projects/sweatshop --role user --order asc --limit 1\n  codex-threads --json messages list --thread <thread-id-or-uri> --order asc --limit 200\n  codex-threads --json messages search \"archive format\" --project /Users/me/Projects/sweatshop --include thread,context,text\n  codex-threads --json messages context <message-id> --before 2 --after 2\n  codex-threads --json events read <thread-id-or-uri> --limit 50\n  codex-threads --json live threads list --limit 5\n  codex-threads --json live threads read <thread-id> --include-turns"
+    about = "Query local Codex archives and selected live app-server thread operations with stable JSON.",
+    long_about = "Query, search, resolve, and read local Codex thread archives plus selected live app-server thread operations with deterministic JSON, predictable errors, and agent-friendly subcommands.",
+    after_help = "Examples:\n  codex-threads --json sync\n  codex-threads --json doctor\n  codex-threads --json recall \"build a CLI\" --limit-threads 8 --context-window 6\n  codex-threads --json projects list\n  codex-threads --json projects recent --project /Users/me/Projects/sweatshop --limit 5\n  codex-threads --json threads list --project /Users/me/Projects/sweatshop --order asc --limit 1\n  codex-threads --json threads search \"build a CLI\" --limit 20 --include thread,events-summary\n  codex-threads --json threads search \"refactor index\" --project /Users/me/Projects/sweatshop\n  codex-threads --json threads resolve \"tweet idea\"\n  codex-threads --json threads read <thread-id-or-uri>\n  codex-threads --json threads timeline <thread-id-or-uri> --around <message-id> --window 3\n  codex-threads --json messages list --project /Users/me/Projects/sweatshop --role user --order asc --limit 1\n  codex-threads --json messages list --thread <thread-id-or-uri> --order asc --limit 200\n  codex-threads --json messages search \"archive format\" --project /Users/me/Projects/sweatshop --include thread,context,text\n  codex-threads --json messages context <message-id> --before 2 --after 2\n  codex-threads --json events read <thread-id-or-uri> --limit 50\n  codex-threads --json live threads list --limit 5\n  codex-threads --json live threads read <thread-id> --include-turns\n  codex-threads --json live messages send --thread <thread-id> --text \"Continue\" --yes"
 )]
 pub struct Cli {
     #[arg(long, global = true, action = ArgAction::SetTrue, help = "Emit machine-readable JSON to stdout")]
@@ -127,6 +127,9 @@ enum LiveCommand {
     #[command(subcommand)]
     #[command(about = "List and read threads through app-server")]
     Threads(LiveThreadCommand),
+    #[command(subcommand)]
+    #[command(about = "Send messages through app-server")]
+    Messages(LiveMessageCommand),
 }
 
 #[derive(Debug, Subcommand)]
@@ -135,6 +138,12 @@ enum LiveThreadCommand {
     List(LiveThreadListArgs),
     #[command(about = "Read one stored thread through app-server thread/read")]
     Read(LiveThreadReadArgs),
+}
+
+#[derive(Debug, Subcommand)]
+enum LiveMessageCommand {
+    #[command(about = "Send one text message through app-server turn/start")]
+    Send(LiveMessageSendArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -416,6 +425,31 @@ struct LiveThreadReadArgs {
         help = "Include turns and thread items from app-server history"
     )]
     include_turns: bool,
+}
+
+#[derive(Debug, Args)]
+struct LiveMessageSendArgs {
+    #[arg(long, help = "App-server thread id to submit the message to")]
+    thread: String,
+    #[arg(long, allow_hyphen_values = true, help = "Text message to submit")]
+    text: String,
+    #[arg(
+        long,
+        help = "Stable client id for the submitted user message; generated when omitted"
+    )]
+    client_user_message_id: Option<String>,
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        help = "Submit and return after turn/start accepts the turn; this is currently the only mode"
+    )]
+    detach: bool,
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        help = "Confirm this command may mutate a live thread"
+    )]
+    yes: bool,
 }
 
 #[derive(Debug, Args)]
@@ -942,6 +976,60 @@ fn dispatch_live(args: LiveArgs, json_mode: bool) -> Result<i32, (String, AppErr
                 }
             }
         },
+        LiveCommand::Messages(command) => match command {
+            LiveMessageCommand::Send(args) => {
+                let command = "live messages send";
+                if !args.yes {
+                    return Err((
+                        command.to_string(),
+                        AppError::with_details(
+                            ErrorCode::UsageError,
+                            "live messages send mutates a live thread; rerun with --yes to submit",
+                            json!({ "retry_with": "--yes" }),
+                        ),
+                        None,
+                    ));
+                }
+
+                let thread_id = args.thread;
+                let client_user_message_id = args
+                    .client_user_message_id
+                    .unwrap_or_else(new_client_user_message_id);
+                let params = json!({
+                    "threadId": thread_id,
+                    "clientUserMessageId": client_user_message_id,
+                    "input": [{
+                        "type": "text",
+                        "text": args.text,
+                        "text_elements": [],
+                    }],
+                });
+
+                match live::request(&options, "turn/start", params) {
+                    Ok(result) => {
+                        let turn = live_response_field(command, &result, "turn")?;
+                        let turn_id = live_string_field(command, &turn, "id")?;
+                        emit_success(
+                            command,
+                            json_mode,
+                            json!({
+                                "backend": "app_server",
+                                "transport": live::TRANSPORT,
+                                "thread_id": thread_id,
+                                "turn_id": turn_id,
+                                "client_user_message_id": client_user_message_id,
+                                "submitted": true,
+                                "mode": "detach",
+                                "turn": turn,
+                            }),
+                            None,
+                        );
+                        Ok(0)
+                    }
+                    Err(error) => Err((command.to_string(), error, None)),
+                }
+            }
+        },
     }
 }
 
@@ -984,6 +1072,36 @@ fn live_response_field(
             None,
         )
     })
+}
+
+fn live_string_field(
+    command: &str,
+    result: &Value,
+    field: &str,
+) -> Result<String, (String, AppError, Option<bool>)> {
+    result
+        .get(field)
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            (
+                command.to_string(),
+                AppError::with_details(
+                    ErrorCode::LiveFailed,
+                    format!("app-server response field `{field}` was missing or not a string"),
+                    json!({
+                        "field": field,
+                        "response": result,
+                    }),
+                ),
+                None,
+            )
+        })
+}
+
+fn new_client_user_message_id() -> String {
+    let timestamp = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
+    format!("codex-threads-{}-{timestamp}", std::process::id())
 }
 
 fn parse_include_options(

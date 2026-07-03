@@ -1,6 +1,6 @@
 # codex-threads
 
-`codex-threads` is a local CLI for querying Codex session archives and selected live app-server thread metadata with stable JSON, predictable errors, and minimal noise.
+`codex-threads` is a local CLI for querying Codex session archives and selected live app-server thread operations with stable JSON, predictable errors, and minimal noise.
 
 It is designed for repeated agent use against local `~/.codex` data, not as a hosted service or GUI.
 
@@ -19,6 +19,7 @@ It is designed for repeated agent use against local `~/.codex` data, not as a ho
 - Adds rich search includes, URI normalization, current-thread exclusion, and
   turn/tool-call timeline reads for agent workflows
 - Adds read-only `live threads list/read` commands backed by `codex app-server`
+- Adds guarded `live messages send --detach` submission through `codex app-server`
 - Supports exact reads by stable ids after discovery/search
 - Keeps machine-readable output stable with `--json`
 
@@ -87,6 +88,7 @@ codex-threads --json messages context <message-id> --before 2 --after 2
 codex-threads --json events read <thread-id> --limit 50
 codex-threads --json live threads list --limit 5
 codex-threads --json live threads read <thread-id> --include-turns
+codex-threads --json live messages send --thread <thread-id> --text "Continue" --yes
 codex-threads --json index stats
 codex-threads --json debug paths
 ```
@@ -114,7 +116,9 @@ codex-threads --json debug paths
 - `doctor` is intentionally read-only: it reports archive discovery, index state, and whether a sync is needed without mutating the derived index
 - `doctor` also exposes live `sync.progress` when a long-running rebuild is in flight, so you can poll one command instead of guessing whether the indexer is still moving
 - `live` commands spawn `codex app-server --stdio`, perform the app-server JSON-RPC initialize handshake, and call app-server APIs without reading or writing the archive index
-- `live threads list/read` are read-only. Creating threads, sending messages, and delegation are not implemented in this archive CLI yet
+- `live threads list/read` are read-only
+- `live messages send` calls app-server `turn/start`, requires `--yes`, and currently returns immediately in detach mode after app-server accepts the turn
+- Creating threads, delegation helpers, steering, and `--wait` streaming are not implemented in this archive CLI yet
 
 ## Agent-First Recall
 
