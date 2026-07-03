@@ -60,6 +60,57 @@ fn run_json(temp: &TempDir, args: &[&str]) -> (i32, Value, String) {
     (status, value, stderr)
 }
 
+#[cfg(unix)]
+fn fake_app_server(temp: &TempDir, mode: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = temp.path().join(format!("fake-codex-{mode}"));
+    let script = format!(
+        r#"#!/bin/sh
+mode="{mode}"
+: > "$FAKE_APP_SERVER_LOG"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$FAKE_APP_SERVER_LOG"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"id":0,"result":{{"userAgent":"fake-codex","codexHome":"/tmp/codex","platformFamily":"unix","platformOs":"macos"}}}}'
+      ;;
+    *'"method":"thread/list"'*)
+      if [ "$mode" != "list" ]; then
+        printf '%s\n' '{{"id":1,"error":{{"code":-32000,"message":"unexpected list"}}}}'
+        exit 0
+      fi
+      printf '%s\n' '{{"id":1,"result":{{"data":[{{"id":"live-thread-1","sessionId":"live-thread-1","forkedFromId":null,"parentThreadId":null,"preview":"Live preview","ephemeral":false,"modelProvider":"openai","createdAt":1780000000,"updatedAt":1780000100,"recencyAt":1780000100,"status":"notLoaded","path":"/tmp/live.jsonl","cwd":"/tmp/project","cliVersion":"0.1.0","source":"appServer","threadSource":null,"agentNickname":null,"agentRole":null,"gitInfo":null,"name":"Live thread","turns":[]}}],"nextCursor":"cursor-next","backwardsCursor":"cursor-prev"}}}}'
+      exit 0
+      ;;
+    *'"method":"thread/read"'*)
+      if [ "$mode" != "read" ]; then
+        printf '%s\n' '{{"id":1,"error":{{"code":-32000,"message":"unexpected read"}}}}'
+        exit 0
+      fi
+      printf '%s\n' '{{"id":1,"result":{{"thread":{{"id":"live-thread-1","sessionId":"live-thread-1","forkedFromId":null,"parentThreadId":null,"preview":"Live preview","ephemeral":false,"modelProvider":"openai","createdAt":1780000000,"updatedAt":1780000100,"recencyAt":1780000100,"status":"notLoaded","path":"/tmp/live.jsonl","cwd":"/tmp/project","cliVersion":"0.1.0","source":"appServer","threadSource":null,"agentNickname":null,"agentRole":null,"gitInfo":null,"name":"Live thread","turns":[{{"id":"turn-1","items":[],"itemsView":"full","status":"completed","error":null,"startedAt":1780000001,"completedAt":1780000002,"durationMs":1000}}]}}}}}}'
+      exit 0
+      ;;
+  esac
+done
+"#
+    );
+    fs::write(&path, script).expect("write fake app-server");
+    let mut permissions = fs::metadata(&path).expect("fake metadata").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&path, permissions).expect("chmod fake app-server");
+    path
+}
+
+#[cfg(unix)]
+fn read_fake_app_server_log(path: &Path) -> Vec<Value> {
+    fs::read_to_string(path)
+        .expect("read fake app-server log")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("fake app-server JSON line"))
+        .collect()
+}
+
 fn write_session(temp: &TempDir, relative_path: &str, contents: &str) {
     let path = temp.path().join(relative_path);
     if let Some(parent) = path.parent() {
@@ -441,6 +492,101 @@ fn threads_search_project_filter_reports_ambiguous_and_unknown_queries() {
     );
     assert_eq!(status, 5);
     assert_eq!(json["error"]["code"], "not_found");
+}
+
+#[cfg(unix)]
+#[test]
+fn live_threads_list_uses_app_server_thread_list() {
+    let temp = copied_fixture_home();
+    let codex_bin = fake_app_server(&temp, "list");
+    let log_path = temp.path().join("fake-app-server-list.log");
+
+    let output = bin(&temp)
+        .env("FAKE_APP_SERVER_LOG", &log_path)
+        .args([
+            "--json",
+            "live",
+            "--codex-bin",
+            codex_bin.to_str().expect("utf8 fake path"),
+            "threads",
+            "list",
+            "--limit",
+            "3",
+            "--order",
+            "asc",
+            "--cwd",
+            "/tmp/project",
+            "--search-term",
+            "needle",
+            "--archived",
+            "--use-state-db-only",
+        ])
+        .output()
+        .expect("live list output");
+    let status = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let json = serde_json::from_str::<Value>(&stdout).expect("json stdout");
+
+    assert_eq!(status, 0);
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["command"], "live threads list");
+    assert_eq!(json["data"]["backend"], "app_server");
+    assert_eq!(json["data"]["transport"], "stdio_spawn");
+    assert_eq!(json["data"]["next_cursor"], "cursor-next");
+    assert_eq!(json["data"]["backwards_cursor"], "cursor-prev");
+    assert_eq!(json["data"]["items"][0]["id"], "live-thread-1");
+
+    let log = read_fake_app_server_log(&log_path);
+    assert_eq!(log[0]["method"], "initialize");
+    assert_eq!(log[0]["params"]["clientInfo"]["name"], "codex_threads");
+    assert_eq!(log[1]["method"], "initialized");
+    assert_eq!(log[2]["method"], "thread/list");
+    assert_eq!(log[2]["params"]["limit"], 3);
+    assert_eq!(log[2]["params"]["sortDirection"], "asc");
+    assert_eq!(log[2]["params"]["cwd"], "/tmp/project");
+    assert_eq!(log[2]["params"]["searchTerm"], "needle");
+    assert_eq!(log[2]["params"]["archived"], true);
+    assert_eq!(log[2]["params"]["useStateDbOnly"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn live_threads_read_uses_app_server_thread_read() {
+    let temp = copied_fixture_home();
+    let codex_bin = fake_app_server(&temp, "read");
+    let log_path = temp.path().join("fake-app-server-read.log");
+
+    let output = bin(&temp)
+        .env("FAKE_APP_SERVER_LOG", &log_path)
+        .args([
+            "--json",
+            "live",
+            "--codex-bin",
+            codex_bin.to_str().expect("utf8 fake path"),
+            "threads",
+            "read",
+            "live-thread-1",
+            "--include-turns",
+        ])
+        .output()
+        .expect("live read output");
+    let status = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let json = serde_json::from_str::<Value>(&stdout).expect("json stdout");
+
+    assert_eq!(status, 0);
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["command"], "live threads read");
+    assert_eq!(json["data"]["thread"]["id"], "live-thread-1");
+    assert_eq!(json["data"]["thread"]["turns"][0]["id"], "turn-1");
+    assert_eq!(json["data"]["include_turns"], true);
+
+    let log = read_fake_app_server_log(&log_path);
+    assert_eq!(log[0]["method"], "initialize");
+    assert_eq!(log[1]["method"], "initialized");
+    assert_eq!(log[2]["method"], "thread/read");
+    assert_eq!(log[2]["params"]["threadId"], "live-thread-1");
+    assert_eq!(log[2]["params"]["includeTurns"], true);
 }
 
 #[test]

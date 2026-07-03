@@ -1,20 +1,22 @@
 use crate::envelope::{Envelope, Meta};
 use crate::error::{AppError, ErrorCode};
 use crate::index;
+use crate::live;
 use crate::paths::ResolvedPaths;
 use clap::{ArgAction, Args, Parser, Subcommand};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use std::env;
 use std::fmt;
+use std::time::Duration;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "codex-threads",
     version,
-    about = "Query local Codex conversation archives with stable JSON.",
-    long_about = "Query, search, resolve, and read local Codex thread archives with deterministic JSON, predictable errors, and agent-friendly subcommands.",
-    after_help = "Examples:\n  codex-threads --json sync\n  codex-threads --json doctor\n  codex-threads --json recall \"build a CLI\" --limit-threads 8 --context-window 6\n  codex-threads --json projects list\n  codex-threads --json projects recent --project /Users/me/Projects/sweatshop --limit 5\n  codex-threads --json threads list --project /Users/me/Projects/sweatshop --order asc --limit 1\n  codex-threads --json threads search \"build a CLI\" --limit 20 --include thread,events-summary\n  codex-threads --json threads search \"refactor index\" --project /Users/me/Projects/sweatshop\n  codex-threads --json threads resolve \"tweet idea\"\n  codex-threads --json threads read <thread-id-or-uri>\n  codex-threads --json threads timeline <thread-id-or-uri> --around <message-id> --window 3\n  codex-threads --json messages list --project /Users/me/Projects/sweatshop --role user --order asc --limit 1\n  codex-threads --json messages list --thread <thread-id-or-uri> --order asc --limit 200\n  codex-threads --json messages search \"archive format\" --project /Users/me/Projects/sweatshop --include thread,context,text\n  codex-threads --json messages context <message-id> --before 2 --after 2\n  codex-threads --json events read <thread-id-or-uri> --limit 50"
+    about = "Query local Codex archives and live app-server thread metadata with stable JSON.",
+    long_about = "Query, search, resolve, and read local Codex thread archives plus selected live app-server thread metadata with deterministic JSON, predictable errors, and agent-friendly subcommands.",
+    after_help = "Examples:\n  codex-threads --json sync\n  codex-threads --json doctor\n  codex-threads --json recall \"build a CLI\" --limit-threads 8 --context-window 6\n  codex-threads --json projects list\n  codex-threads --json projects recent --project /Users/me/Projects/sweatshop --limit 5\n  codex-threads --json threads list --project /Users/me/Projects/sweatshop --order asc --limit 1\n  codex-threads --json threads search \"build a CLI\" --limit 20 --include thread,events-summary\n  codex-threads --json threads search \"refactor index\" --project /Users/me/Projects/sweatshop\n  codex-threads --json threads resolve \"tweet idea\"\n  codex-threads --json threads read <thread-id-or-uri>\n  codex-threads --json threads timeline <thread-id-or-uri> --around <message-id> --window 3\n  codex-threads --json messages list --project /Users/me/Projects/sweatshop --role user --order asc --limit 1\n  codex-threads --json messages list --thread <thread-id-or-uri> --order asc --limit 200\n  codex-threads --json messages search \"archive format\" --project /Users/me/Projects/sweatshop --include thread,context,text\n  codex-threads --json messages context <message-id> --before 2 --after 2\n  codex-threads --json events read <thread-id-or-uri> --limit 50\n  codex-threads --json live threads list --limit 5\n  codex-threads --json live threads read <thread-id> --include-turns"
 )]
 pub struct Cli {
     #[arg(long, global = true, action = ArgAction::SetTrue, help = "Emit machine-readable JSON to stdout")]
@@ -44,6 +46,8 @@ enum Command {
     #[command(subcommand)]
     #[command(about = "Read normalized event streams for a thread")]
     Events(EventCommand),
+    #[command(about = "Query a live Codex app-server without touching the archive index")]
+    Live(LiveArgs),
     #[command(subcommand)]
     #[command(about = "Inspect index statistics")]
     Index(IndexCommand),
@@ -96,6 +100,41 @@ enum MessageCommand {
 enum EventCommand {
     #[command(about = "Read the event stream for one exact thread id")]
     Read(ReadEventsArgs),
+}
+
+#[derive(Debug, Args)]
+struct LiveArgs {
+    #[arg(
+        long,
+        global = true,
+        default_value = "codex",
+        help = "Codex executable used to spawn `codex app-server --stdio`"
+    )]
+    codex_bin: String,
+    #[arg(
+        long,
+        global = true,
+        default_value_t = 30_000,
+        help = "Milliseconds to wait for each app-server response"
+    )]
+    timeout_ms: u64,
+    #[command(subcommand)]
+    command: LiveCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum LiveCommand {
+    #[command(subcommand)]
+    #[command(about = "List and read threads through app-server")]
+    Threads(LiveThreadCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum LiveThreadCommand {
+    #[command(about = "List stored threads through app-server thread/list")]
+    List(LiveThreadListArgs),
+    #[command(about = "Read one stored thread through app-server thread/read")]
+    Read(LiveThreadReadArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -334,6 +373,49 @@ struct ReadEventsArgs {
         help = "Maximum number of events to return"
     )]
     limit: usize,
+}
+
+#[derive(Debug, Args)]
+struct LiveThreadListArgs {
+    #[arg(
+        long,
+        default_value_t = 20,
+        help = "Maximum number of live app-server threads to return"
+    )]
+    limit: u32,
+    #[arg(long, help = "Opaque app-server pagination cursor")]
+    cursor: Option<String>,
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = SortOrder::Desc,
+        help = "App-server sort direction"
+    )]
+    order: SortOrder,
+    #[arg(long, allow_hyphen_values = true, help = "Exact cwd filter")]
+    cwd: Option<String>,
+    #[arg(long, help = "Substring filter for extracted thread title")]
+    search_term: Option<String>,
+    #[arg(long, action = ArgAction::SetTrue, help = "Return archived threads")]
+    archived: bool,
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        help = "Ask app-server to read only from its state DB"
+    )]
+    use_state_db_only: bool,
+}
+
+#[derive(Debug, Args)]
+struct LiveThreadReadArgs {
+    #[arg(help = "App-server thread id")]
+    thread_id: String,
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        help = "Include turns and thread items from app-server history"
+    )]
+    include_turns: bool,
 }
 
 #[derive(Debug, Args)]
@@ -747,6 +829,7 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
                 }
             }
         },
+        Command::Live(args) => dispatch_live(args, cli.json),
         Command::Index(command) => match command {
             IndexCommand::Stats => {
                 let command = "index stats";
@@ -779,6 +862,128 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
             }
         },
     }
+}
+
+fn dispatch_live(args: LiveArgs, json_mode: bool) -> Result<i32, (String, AppError, Option<bool>)> {
+    let options = live_client_options(&args)?;
+    match args.command {
+        LiveCommand::Threads(command) => match command {
+            LiveThreadCommand::List(args) => {
+                let command = "live threads list";
+                let mut params = Map::new();
+                params.insert("limit".to_string(), json!(args.limit));
+                params.insert("sortDirection".to_string(), json!(args.order.to_string()));
+                if let Some(cursor) = &args.cursor {
+                    params.insert("cursor".to_string(), json!(cursor));
+                }
+                if let Some(cwd) = &args.cwd {
+                    params.insert("cwd".to_string(), json!(cwd));
+                }
+                if let Some(search_term) = &args.search_term {
+                    params.insert("searchTerm".to_string(), json!(search_term));
+                }
+                if args.archived {
+                    params.insert("archived".to_string(), json!(true));
+                }
+                if args.use_state_db_only {
+                    params.insert("useStateDbOnly".to_string(), json!(true));
+                }
+
+                match live::request(&options, "thread/list", Value::Object(params)) {
+                    Ok(result) => {
+                        let items = live_response_field(command, &result, "data")?;
+                        emit_success(
+                            command,
+                            json_mode,
+                            json!({
+                                "backend": "app_server",
+                                "transport": live::TRANSPORT,
+                                "items": items,
+                                "next_cursor": result.get("nextCursor").cloned().unwrap_or(Value::Null),
+                                "backwards_cursor": result.get("backwardsCursor").cloned().unwrap_or(Value::Null),
+                                "limit": args.limit,
+                                "cursor": args.cursor,
+                                "order": args.order.to_string(),
+                                "cwd": args.cwd,
+                                "search_term": args.search_term,
+                                "archived": args.archived,
+                                "use_state_db_only": args.use_state_db_only,
+                            }),
+                            None,
+                        );
+                        Ok(0)
+                    }
+                    Err(error) => Err((command.to_string(), error, None)),
+                }
+            }
+            LiveThreadCommand::Read(args) => {
+                let command = "live threads read";
+                let params = json!({
+                    "threadId": args.thread_id,
+                    "includeTurns": args.include_turns,
+                });
+                match live::request(&options, "thread/read", params) {
+                    Ok(result) => {
+                        let thread = live_response_field(command, &result, "thread")?;
+                        emit_success(
+                            command,
+                            json_mode,
+                            json!({
+                                "backend": "app_server",
+                                "transport": live::TRANSPORT,
+                                "thread": thread,
+                                "include_turns": args.include_turns,
+                            }),
+                            None,
+                        );
+                        Ok(0)
+                    }
+                    Err(error) => Err((command.to_string(), error, None)),
+                }
+            }
+        },
+    }
+}
+
+fn live_client_options(
+    args: &LiveArgs,
+) -> Result<live::ClientOptions, (String, AppError, Option<bool>)> {
+    if args.timeout_ms == 0 {
+        return Err((
+            "live".to_string(),
+            AppError::with_details(
+                ErrorCode::UsageError,
+                "--timeout-ms must be greater than 0",
+                json!({ "retry_with": "--timeout-ms 30000" }),
+            ),
+            None,
+        ));
+    }
+    Ok(live::ClientOptions {
+        codex_bin: args.codex_bin.clone(),
+        timeout: Duration::from_millis(args.timeout_ms),
+    })
+}
+
+fn live_response_field(
+    command: &str,
+    result: &Value,
+    field: &str,
+) -> Result<Value, (String, AppError, Option<bool>)> {
+    result.get(field).cloned().ok_or_else(|| {
+        (
+            command.to_string(),
+            AppError::with_details(
+                ErrorCode::LiveFailed,
+                format!("app-server response missing `{field}`"),
+                json!({
+                    "field": field,
+                    "response": result,
+                }),
+            ),
+            None,
+        )
+    })
 }
 
 fn parse_include_options(

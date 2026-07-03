@@ -12,6 +12,7 @@ pub enum ErrorCode {
     NotFound,
     Ambiguous,
     SyncFailed,
+    LiveFailed,
     InternalError,
 }
 
@@ -24,6 +25,7 @@ impl ErrorCode {
             Self::NotFound => "not_found",
             Self::Ambiguous => "ambiguous",
             Self::SyncFailed => "sync_failed",
+            Self::LiveFailed => "live_failed",
             Self::InternalError => "internal_error",
         }
     }
@@ -36,6 +38,7 @@ impl ErrorCode {
             Self::NotFound => 5,
             Self::Ambiguous => 6,
             Self::SyncFailed => 7,
+            Self::LiveFailed => 8,
             Self::InternalError => 1,
         }
     }
