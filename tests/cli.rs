@@ -60,65 +60,6 @@ fn run_json(temp: &TempDir, args: &[&str]) -> (i32, Value, String) {
     (status, value, stderr)
 }
 
-#[cfg(unix)]
-fn fake_app_server(temp: &TempDir, mode: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-
-    let path = temp.path().join(format!("fake-codex-{mode}"));
-    let script = format!(
-        r#"#!/bin/sh
-mode="{mode}"
-: > "$FAKE_APP_SERVER_LOG"
-while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$FAKE_APP_SERVER_LOG"
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '%s\n' '{{"id":0,"result":{{"userAgent":"fake-codex","codexHome":"/tmp/codex","platformFamily":"unix","platformOs":"macos"}}}}'
-      ;;
-    *'"method":"thread/list"'*)
-      if [ "$mode" != "list" ]; then
-        printf '%s\n' '{{"id":1,"error":{{"code":-32000,"message":"unexpected list"}}}}'
-        exit 0
-      fi
-      printf '%s\n' '{{"id":1,"result":{{"data":[{{"id":"live-thread-1","sessionId":"live-thread-1","forkedFromId":null,"parentThreadId":null,"preview":"Live preview","ephemeral":false,"modelProvider":"openai","createdAt":1780000000,"updatedAt":1780000100,"recencyAt":1780000100,"status":"notLoaded","path":"/tmp/live.jsonl","cwd":"/tmp/project","cliVersion":"0.1.0","source":"appServer","threadSource":null,"agentNickname":null,"agentRole":null,"gitInfo":null,"name":"Live thread","turns":[]}}],"nextCursor":"cursor-next","backwardsCursor":"cursor-prev"}}}}'
-      exit 0
-      ;;
-    *'"method":"thread/read"'*)
-      if [ "$mode" != "read" ]; then
-        printf '%s\n' '{{"id":1,"error":{{"code":-32000,"message":"unexpected read"}}}}'
-        exit 0
-      fi
-      printf '%s\n' '{{"id":1,"result":{{"thread":{{"id":"live-thread-1","sessionId":"live-thread-1","forkedFromId":null,"parentThreadId":null,"preview":"Live preview","ephemeral":false,"modelProvider":"openai","createdAt":1780000000,"updatedAt":1780000100,"recencyAt":1780000100,"status":"notLoaded","path":"/tmp/live.jsonl","cwd":"/tmp/project","cliVersion":"0.1.0","source":"appServer","threadSource":null,"agentNickname":null,"agentRole":null,"gitInfo":null,"name":"Live thread","turns":[{{"id":"turn-1","items":[],"itemsView":"full","status":"completed","error":null,"startedAt":1780000001,"completedAt":1780000002,"durationMs":1000}}]}}}}}}'
-      exit 0
-      ;;
-    *'"method":"turn/start"'*)
-      if [ "$mode" != "send" ]; then
-        printf '%s\n' '{{"id":1,"error":{{"code":-32000,"message":"unexpected turn start"}}}}'
-        exit 0
-      fi
-      printf '%s\n' '{{"id":1,"result":{{"turn":{{"id":"turn-send-1","items":[],"itemsView":"full","status":"running","error":null,"startedAt":1780000200,"completedAt":null,"durationMs":null}}}}}}'
-      exit 0
-      ;;
-  esac
-done
-"#
-    );
-    fs::write(&path, script).expect("write fake app-server");
-    let mut permissions = fs::metadata(&path).expect("fake metadata").permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(&path, permissions).expect("chmod fake app-server");
-    path
-}
-
-#[cfg(unix)]
-fn read_fake_app_server_log(path: &Path) -> Vec<Value> {
-    fs::read_to_string(path)
-        .expect("read fake app-server log")
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).expect("fake app-server JSON line"))
-        .collect()
-}
-
 fn write_session(temp: &TempDir, relative_path: &str, contents: &str) {
     let path = temp.path().join(relative_path);
     if let Some(parent) = path.parent() {
@@ -134,6 +75,24 @@ fn append_session_index(temp: &TempDir, line: &str) {
         .open(path)
         .expect("open session index");
     writeln!(file, "{line}").expect("append session index");
+}
+
+#[test]
+fn root_help_defines_the_archive_retrieval_boundary() {
+    let output = Command::cargo_bin("codex-threads")
+        .expect("cargo bin")
+        .arg("--help")
+        .output()
+        .expect("help output");
+    assert!(output.status.success());
+
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let normalized = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(normalized.contains("Read-only archive retrieval and analysis"));
+    assert!(
+        normalized.contains("Live task status and lifecycle operations are intentionally outside")
+    );
+    assert!(!stdout.contains("\n  live"));
 }
 
 fn add_same_project_ordering_threads(temp: &TempDir) {
@@ -500,199 +459,6 @@ fn threads_search_project_filter_reports_ambiguous_and_unknown_queries() {
     );
     assert_eq!(status, 5);
     assert_eq!(json["error"]["code"], "not_found");
-}
-
-#[cfg(unix)]
-#[test]
-fn live_threads_list_uses_app_server_thread_list() {
-    let temp = copied_fixture_home();
-    let codex_bin = fake_app_server(&temp, "list");
-    let log_path = temp.path().join("fake-app-server-list.log");
-
-    let output = bin(&temp)
-        .env("FAKE_APP_SERVER_LOG", &log_path)
-        .args([
-            "--json",
-            "live",
-            "--codex-bin",
-            codex_bin.to_str().expect("utf8 fake path"),
-            "threads",
-            "list",
-            "--limit",
-            "3",
-            "--order",
-            "asc",
-            "--cwd",
-            "/tmp/project",
-            "--search-term",
-            "needle",
-            "--archived",
-            "--use-state-db-only",
-        ])
-        .output()
-        .expect("live list output");
-    let status = output.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-    let json = serde_json::from_str::<Value>(&stdout).expect("json stdout");
-
-    assert_eq!(status, 0);
-    assert_eq!(json["ok"], true);
-    assert_eq!(json["command"], "live threads list");
-    assert_eq!(json["data"]["backend"], "app_server");
-    assert_eq!(json["data"]["transport"], "stdio_spawn");
-    assert_eq!(json["data"]["next_cursor"], "cursor-next");
-    assert_eq!(json["data"]["backwards_cursor"], "cursor-prev");
-    assert_eq!(json["data"]["items"][0]["id"], "live-thread-1");
-
-    let log = read_fake_app_server_log(&log_path);
-    assert_eq!(log[0]["method"], "initialize");
-    assert_eq!(log[0]["params"]["clientInfo"]["name"], "codex_threads");
-    assert_eq!(log[1]["method"], "initialized");
-    assert_eq!(log[2]["method"], "thread/list");
-    assert_eq!(log[2]["params"]["limit"], 3);
-    assert_eq!(log[2]["params"]["sortDirection"], "asc");
-    assert_eq!(log[2]["params"]["cwd"], "/tmp/project");
-    assert_eq!(log[2]["params"]["searchTerm"], "needle");
-    assert_eq!(log[2]["params"]["archived"], true);
-    assert_eq!(log[2]["params"]["useStateDbOnly"], true);
-}
-
-#[cfg(unix)]
-#[test]
-fn live_threads_read_uses_app_server_thread_read() {
-    let temp = copied_fixture_home();
-    let codex_bin = fake_app_server(&temp, "read");
-    let log_path = temp.path().join("fake-app-server-read.log");
-
-    let output = bin(&temp)
-        .env("FAKE_APP_SERVER_LOG", &log_path)
-        .args([
-            "--json",
-            "live",
-            "--codex-bin",
-            codex_bin.to_str().expect("utf8 fake path"),
-            "threads",
-            "read",
-            "live-thread-1",
-            "--include-turns",
-        ])
-        .output()
-        .expect("live read output");
-    let status = output.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-    let json = serde_json::from_str::<Value>(&stdout).expect("json stdout");
-
-    assert_eq!(status, 0);
-    assert_eq!(json["ok"], true);
-    assert_eq!(json["command"], "live threads read");
-    assert_eq!(json["data"]["thread"]["id"], "live-thread-1");
-    assert_eq!(json["data"]["thread"]["turns"][0]["id"], "turn-1");
-    assert_eq!(json["data"]["include_turns"], true);
-
-    let log = read_fake_app_server_log(&log_path);
-    assert_eq!(log[0]["method"], "initialize");
-    assert_eq!(log[1]["method"], "initialized");
-    assert_eq!(log[2]["method"], "thread/read");
-    assert_eq!(log[2]["params"]["threadId"], "live-thread-1");
-    assert_eq!(log[2]["params"]["includeTurns"], true);
-}
-
-#[cfg(unix)]
-#[test]
-fn live_messages_send_requires_yes_before_spawning_app_server() {
-    let temp = copied_fixture_home();
-    let codex_bin = fake_app_server(&temp, "send");
-    let log_path = temp.path().join("fake-app-server-send-without-yes.log");
-
-    let output = bin(&temp)
-        .env("FAKE_APP_SERVER_LOG", &log_path)
-        .args([
-            "--json",
-            "live",
-            "--codex-bin",
-            codex_bin.to_str().expect("utf8 fake path"),
-            "messages",
-            "send",
-            "--thread",
-            "live-thread-1",
-            "--text",
-            "Hello from CLI",
-        ])
-        .output()
-        .expect("live send without yes output");
-    let status = output.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-    let json = serde_json::from_str::<Value>(&stdout).expect("json stdout");
-
-    assert_eq!(status, 2);
-    assert_eq!(json["ok"], false);
-    assert_eq!(json["command"], "live messages send");
-    assert_eq!(json["error"]["code"], "usage_error");
-    assert_eq!(json["error"]["details"]["retry_with"], "--yes");
-    assert!(
-        !log_path.exists(),
-        "app-server should not be spawned until --yes is present"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn live_messages_send_detach_uses_app_server_turn_start() {
-    let temp = copied_fixture_home();
-    let codex_bin = fake_app_server(&temp, "send");
-    let log_path = temp.path().join("fake-app-server-send.log");
-
-    let output = bin(&temp)
-        .env("FAKE_APP_SERVER_LOG", &log_path)
-        .args([
-            "--json",
-            "live",
-            "--codex-bin",
-            codex_bin.to_str().expect("utf8 fake path"),
-            "messages",
-            "send",
-            "--thread",
-            "live-thread-1",
-            "--text",
-            "Hello from CLI",
-            "--client-user-message-id",
-            "client-msg-1",
-            "--detach",
-            "--yes",
-        ])
-        .output()
-        .expect("live send output");
-    let status = output.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-    let json = serde_json::from_str::<Value>(&stdout).expect("json stdout");
-
-    assert_eq!(status, 0);
-    assert_eq!(json["ok"], true);
-    assert_eq!(json["command"], "live messages send");
-    assert_eq!(json["data"]["backend"], "app_server");
-    assert_eq!(json["data"]["transport"], "stdio_spawn");
-    assert_eq!(json["data"]["thread_id"], "live-thread-1");
-    assert_eq!(json["data"]["turn_id"], "turn-send-1");
-    assert_eq!(json["data"]["client_user_message_id"], "client-msg-1");
-    assert_eq!(json["data"]["submitted"], true);
-    assert_eq!(json["data"]["mode"], "detach");
-    assert_eq!(json["data"]["turn"]["id"], "turn-send-1");
-
-    let log = read_fake_app_server_log(&log_path);
-    assert_eq!(log[0]["method"], "initialize");
-    assert_eq!(log[1]["method"], "initialized");
-    assert_eq!(log[2]["method"], "turn/start");
-    assert_eq!(log[2]["params"]["threadId"], "live-thread-1");
-    assert_eq!(log[2]["params"]["clientUserMessageId"], "client-msg-1");
-    assert_eq!(log[2]["params"]["input"][0]["type"], "text");
-    assert_eq!(log[2]["params"]["input"][0]["text"], "Hello from CLI");
-    assert_eq!(
-        log[2]["params"]["input"][0]["text_elements"]
-            .as_array()
-            .expect("text_elements array")
-            .len(),
-        0
-    );
 }
 
 #[test]
@@ -1537,4 +1303,1578 @@ fn ambiguous_errors_include_agent_action_fields() {
         "threads read <thread-id>"
     );
     assert!(json["error"]["details"]["suggested_next_commands"].is_array());
+}
+
+#[test]
+fn paginated_segments_reconstruct_canonical_chain_and_expose_branches() {
+    let temp = copied_fixture_home();
+    let main_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let seg_parent = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let seg_leaf = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+
+    // Abandoned root segment (interrupted)
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/26/rollout-2026-11-26T18-14-03-{main_id}.jsonl"),
+        &format!(
+            "{{\"timestamp\":\"2026-11-26T09:14:03Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{main_id}\",\"forked_from_id\":\"{THREAD_ONE}\",\"forked_from_ordinal_exclusive\":9268,\"history_mode\":\"paginated\",\"history_base\":{{\"thread_id\":\"{THREAD_ONE}\",\"end_ordinal_exclusive\":9268,\"end_byte_offset\":100}},\"timestamp\":\"2026-11-26T09:14:03Z\",\"cwd\":\"/workspace/paginated\",\"cli_version\":\"0.171.0-alpha.13.2\",\"source\":\"vscode\"}}}}\n{{\"timestamp\":\"2026-11-26T09:14:04Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"turn_aborted\",\"reason\":\"interrupted\"}}}}\n"
+        ),
+    );
+
+    // Active chain parent segment: first turn kept, second turn truncated by child end_byte_offset
+    let parent_kept = format!(
+        "{{\"timestamp\":\"2026-11-26T09:17:36Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{main_id}\",\"forked_from_id\":\"{THREAD_ONE}\",\"forked_from_ordinal_exclusive\":9227,\"history_mode\":\"paginated\",\"history_base\":{{\"thread_id\":\"{THREAD_ONE}\",\"end_ordinal_exclusive\":9227,\"end_byte_offset\":100}},\"timestamp\":\"2026-11-26T09:17:36Z\",\"cwd\":\"/workspace/paginated\",\"cli_version\":\"0.171.0-alpha.13.2\",\"source\":\"vscode\"}}}}\n{{\"timestamp\":\"2026-11-26T09:17:37Z\",\"type\":\"turn_context\",\"payload\":{{\"turn_id\":\"turn-p1\",\"cwd\":\"/workspace/paginated\"}}}}\n{{\"timestamp\":\"2026-11-26T09:17:38Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"first canonical question\"}}]}}}}\n{{\"timestamp\":\"2026-11-26T09:17:39Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"first canonical answer\"}}]}}}}\n"
+    );
+    let cutoff = parent_kept.len();
+    let parent_abandoned_tail = "{\"timestamp\":\"2026-11-26T10:09:03Z\",\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"turn-abandoned\",\"cwd\":\"/workspace/paginated\"}}\n{\"timestamp\":\"2026-11-26T10:09:04Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"abandoned typo question that was rewound\"}]}}\n";
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/26/rollout-2026-11-26T18-17-36-{main_id}_{seg_parent}.jsonl"),
+        &format!("{parent_kept}{parent_abandoned_tail}"),
+    );
+
+    // Active leaf segment continuing from parent_kept cutoff
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/27/rollout-2026-11-27T00-31-29-{main_id}_{seg_leaf}.jsonl"),
+        &format!(
+            "{{\"timestamp\":\"2026-11-27T00:31:29Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{main_id}\",\"forked_from_id\":\"{THREAD_ONE}\",\"forked_from_ordinal_exclusive\":9227,\"history_mode\":\"paginated\",\"history_base\":{{\"thread_id\":\"{seg_parent}\",\"end_ordinal_exclusive\":4,\"end_byte_offset\":{cutoff}}},\"timestamp\":\"2026-11-27T00:31:29Z\",\"cwd\":\"/workspace/paginated\",\"cli_version\":\"0.171.0-alpha.13.2\",\"source\":\"vscode\"}}}}\n{{\"timestamp\":\"2026-11-27T00:31:30Z\",\"type\":\"turn_context\",\"payload\":{{\"turn_id\":\"turn-p2\",\"cwd\":\"/workspace/paginated\"}}}}\n{{\"timestamp\":\"2026-11-27T00:31:31Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"edited follow-up question\"}}]}}}}\n{{\"timestamp\":\"2026-11-27T00:31:35Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"edited follow-up answer referencing /workspace/paginated/report.md\"}}]}}}}\n{{\"timestamp\":\"2026-11-27T00:31:36Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\"}}}}\n"
+        ),
+    );
+
+    let (status, sync_json, _stderr) = run_json(&temp, &["--json", "sync"]);
+    assert_eq!(status, 0);
+    // 4 original fixture threads + 1 logical paginated thread = 5 threads (not 7!)
+    assert_eq!(sync_json["data"]["thread_count"], 5);
+
+    let (status, read_json, _stderr) = run_json(&temp, &["--json", "threads", "read", main_id]);
+    assert_eq!(status, 0);
+    assert_eq!(read_json["data"]["thread"]["thread_id"], main_id);
+    assert_eq!(read_json["data"]["thread"]["segment_count"], 3);
+    assert_eq!(read_json["data"]["thread"]["abandoned_branch_count"], 1);
+    assert_eq!(read_json["data"]["thread"]["active_segment_id"], seg_leaf);
+    assert_eq!(read_json["data"]["thread"]["forked_from_id"], THREAD_ONE);
+    assert_eq!(
+        read_json["data"]["thread"]["forked_from_ordinal_exclusive"],
+        9227
+    );
+    assert_eq!(read_json["data"]["thread"]["last_status"], "task_complete");
+
+    // Reading by segment ID resolves to the logical thread
+    let (status, seg_read, _stderr) = run_json(&temp, &["--json", "threads", "read", seg_leaf]);
+    assert_eq!(status, 0);
+    assert_eq!(seg_read["data"]["thread"]["thread_id"], main_id);
+
+    // Canonical messages include parent pre-cutoff + leaf, and EXCLUDE abandoned tail
+    let (status, msgs_json, _stderr) = run_json(
+        &temp,
+        &[
+            "--json", "messages", "list", "--thread", main_id, "--order", "asc", "--limit", "20",
+        ],
+    );
+    assert_eq!(status, 0);
+    let items = msgs_json["data"]["items"].as_array().expect("items");
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0]["text"], "first canonical question");
+    assert_eq!(items[1]["text"], "first canonical answer");
+    assert_eq!(items[2]["text"], "edited follow-up question");
+    assert!(
+        items
+            .iter()
+            .all(|item| !item["text"].as_str().unwrap().contains("abandoned typo"))
+    );
+
+    // Branches view shows active chain (2) and abandoned segments (1)
+    let (status, branches_json, _stderr) =
+        run_json(&temp, &["--json", "threads", "branches", main_id]);
+    assert_eq!(status, 0);
+    assert_eq!(
+        branches_json["data"]["active_chain"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        branches_json["data"]["abandoned_segments"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Events read spans across both active segment files cleanly
+    let (status, events_json, _stderr) = run_json(
+        &temp,
+        &["--json", "events", "read", main_id, "--limit", "50"],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(events_json["data"]["items"].as_array().unwrap().len(), 9);
+}
+
+#[test]
+fn modern_response_item_phase_annotations_and_compaction() {
+    let temp = copied_fixture_home();
+    let tid = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/28/rollout-2026-11-28T10-00-00-{tid}.jsonl"),
+        &format!(
+            concat!(
+                "{{\"timestamp\":\"2026-11-28T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{tid}\",\"timestamp\":\"2026-11-28T10:00:00Z\",\"cwd\":\"/workspace/modern\",\"cli_version\":\"0.171.0-alpha.13.2\",\"source\":\"vscode\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T10:00:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"# AGENTS.md instructions for /workspace/modern\\nsecret boilerplate\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T10:00:02Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"<environment_context><cwd>/workspace/modern</cwd></environment_context>\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T10:00:03Z\",\"type\":\"turn_context\",\"payload\":{{\"turn_id\":\"turn-m1\",\"cwd\":\"/workspace/modern\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T10:00:04Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"check compaction handling\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T10:00:05Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":[{{\"type\":\"output_text\",\"text\":\"Scanning compaction records now.\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T10:00:06Z\",\"type\":\"compacted\",\"payload\":{{\"message\":\"\",\"window_number\":5,\"window_id\":\"win-5\",\"previous_window_id\":\"win-4\",\"replacement_history\":[{{\"type\":\"message\",\"role\":\"user\"}},{{\"type\":\"compaction\",\"encrypted_content\":\"abc\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T10:00:07Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"Compaction preserves raw events and appends a compacted snapshot in /workspace/modern/out.md.\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T10:01:00Z\",\"type\":\"turn_context\",\"payload\":{{\"turn_id\":\"turn-m2\",\"cwd\":\"/workspace/modern\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T10:01:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"# Response annotations:\\n<response-annotations>\\n[{{\\\"id\\\":\\\"ann-1\\\",\\\"text\\\":\\\"snapshot\\\",\\\"annotation\\\":\\\"What about equivalence testing?\\\"}}]\\n</response-annotations>\\n\\n## My request:\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T10:01:05Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\":codex-annotation{{index=\\\"1\\\" id=\\\"ann-1\\\"}} Use a non-inferiority margin before scaling.\\n<oai-mem-citation>note</oai-mem-citation>\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T10:01:06Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\"}}}}\n"
+            ),
+            tid = tid
+        ),
+    );
+
+    let (status, _sync, _stderr) = run_json(&temp, &["--json", "sync"]);
+    assert_eq!(status, 0);
+
+    // System-injected user messages excluded; annotations cleanly extracted
+    let (status, msgs, _stderr) = run_json(
+        &temp,
+        &[
+            "--json", "messages", "list", "--thread", tid, "--order", "asc", "--limit", "20",
+        ],
+    );
+    assert_eq!(status, 0);
+    let items = msgs["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 5);
+    assert_eq!(items[0]["text"], "check compaction handling");
+    assert_eq!(items[1]["phase"], "commentary");
+    assert_eq!(items[2]["phase"], "final_answer");
+    assert_eq!(items[3]["kind"], "user_annotation");
+    assert_eq!(items[3]["text"], "What about equivalence testing?");
+    assert_eq!(items[4]["phase"], "final_answer");
+
+    // --phase final_answer filter
+    let (status, finals, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "messages",
+            "list",
+            "--thread",
+            tid,
+            "--phase",
+            "final_answer",
+            "--order",
+            "asc",
+        ],
+    );
+    assert_eq!(status, 0);
+    let final_items = finals["data"]["items"].as_array().unwrap();
+    assert_eq!(final_items.len(), 2);
+    assert!(final_items.iter().all(|m| m["phase"] == "final_answer"));
+
+    // --phase commentary filter on messages search
+    let (status, commentary_hits, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "messages",
+            "search",
+            "compaction",
+            "--phase",
+            "commentary",
+        ],
+    );
+    assert_eq!(status, 0);
+    let hits = commentary_hits["data"]["items"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["phase"], "commentary");
+
+    // Timeline surfaces compaction boundaries
+    let (status, tl, _stderr) = run_json(&temp, &["--json", "threads", "timeline", tid]);
+    assert_eq!(status, 0);
+    assert_eq!(tl["data"]["thread"]["compaction_count"], 1);
+    assert_eq!(tl["data"]["compactions"].as_array().unwrap().len(), 1);
+    assert_eq!(tl["data"]["compactions"][0]["window_number"], 5);
+    assert_eq!(tl["data"]["compactions"][0]["replacement_history_count"], 2);
+}
+
+#[test]
+fn threads_overview_summarizes_turns_compactions_and_fork_parent() {
+    let temp = copied_fixture_home();
+    let tid = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/28/rollout-2026-11-28T11-00-00-{tid}.jsonl"),
+        &format!(
+            concat!(
+                "{{\"timestamp\":\"2026-11-28T11:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{tid}\",\"forked_from_id\":\"{parent}\",\"forked_from_ordinal_exclusive\":42,\"timestamp\":\"2026-11-28T11:00:00Z\",\"cwd\":\"/workspace/overview\",\"cli_version\":\"0.171.0-alpha.13.2\",\"source\":\"vscode\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T11:00:01Z\",\"type\":\"turn_context\",\"payload\":{{\"turn_id\":\"t1\",\"cwd\":\"/workspace/overview\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T11:00:02Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"first turn question\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T11:00:03Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":[{{\"type\":\"output_text\",\"text\":\"working on turn 1\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T11:00:04Z\",\"type\":\"compacted\",\"payload\":{{\"message\":\"\",\"window_number\":2,\"replacement_history\":[{{}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T11:00:05Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"Done with turn 1, see /workspace/overview/summary.md\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T11:01:00Z\",\"type\":\"turn_context\",\"payload\":{{\"turn_id\":\"t2\",\"cwd\":\"/workspace/overview\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T11:01:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"second turn question\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T11:01:05Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"Done with turn 2\"}}]}}}}\n"
+            ),
+            tid = tid,
+            parent = THREAD_ONE
+        ),
+    );
+
+    let (status, _sync, _stderr) = run_json(&temp, &["--json", "sync"]);
+    assert_eq!(status, 0);
+
+    let (status, ov, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "threads",
+            "overview",
+            tid,
+            "--follow-fork",
+            "--max-turns",
+            "1",
+            "--cursor",
+            "0",
+        ],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(ov["data"]["turn_count"], 2);
+    assert_eq!(ov["data"]["truncated"], true);
+    assert_eq!(ov["data"]["next_cursor"], 1);
+    assert_eq!(ov["data"]["parent_thread"]["thread_id"], THREAD_ONE);
+    assert_eq!(ov["data"]["parent_thread"]["found"], true);
+    assert_eq!(
+        ov["data"]["parent_thread"]["title"],
+        "Design codex-threads CLI"
+    );
+    let turns = ov["data"]["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0]["turn_index"], 1);
+    assert_eq!(turns[0]["commentary_count"], 1);
+    assert_eq!(turns[0]["compacted_during_turn"], true);
+    assert_eq!(
+        turns[0]["referenced_paths"][0],
+        "/workspace/overview/summary.md"
+    );
+}
+
+#[test]
+fn no_sync_direct_reads_exact_thread_without_creating_index() {
+    let temp = copied_fixture_home();
+    let index_path = temp.path().join("codex-threads/index.sqlite");
+    assert!(!index_path.exists());
+
+    // Exact thread commands work via direct archive parsing with --no-sync
+    let (status, ov, _stderr) = run_json(
+        &temp,
+        &["--json", "--no-sync", "threads", "overview", THREAD_ONE],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(ov["data"]["thread"]["thread_id"], THREAD_ONE);
+    assert_eq!(ov["meta"]["direct_read"], true);
+    assert_eq!(ov["meta"]["auto_sync_performed"], false);
+    assert!(!index_path.exists());
+
+    let (status, rd, _stderr) = run_json(
+        &temp,
+        &["--json", "--no-sync", "threads", "read", THREAD_ONE],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(rd["meta"]["direct_read"], true);
+    assert!(!index_path.exists());
+
+    let (status, msgs, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "--no-sync",
+            "messages",
+            "list",
+            "--thread",
+            THREAD_ONE,
+            "--order",
+            "asc",
+        ],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(msgs["meta"]["direct_read"], true);
+    assert_eq!(msgs["data"]["items"].as_array().unwrap().len(), 3);
+    assert!(!index_path.exists());
+
+    let (status, tl, _stderr) = run_json(
+        &temp,
+        &["--json", "--no-sync", "threads", "timeline", THREAD_ONE],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(tl["meta"]["direct_read"], true);
+    assert!(!index_path.exists());
+
+    let (status, ev, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "--no-sync",
+            "events",
+            "read",
+            THREAD_ONE,
+            "--limit",
+            "5",
+        ],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(ev["meta"]["direct_read"], true);
+    assert_eq!(ev["data"]["items"].as_array().unwrap().len(), 5);
+    assert!(!index_path.exists());
+
+    // Index-wide recall without an index returns index_missing cleanly
+    let (status, rec, _stderr) = run_json(&temp, &["--json", "--no-sync", "recall", "build a CLI"]);
+    assert_eq!(status, 4);
+    assert_eq!(rec["error"]["code"], "index_missing");
+    assert!(!index_path.exists());
+}
+
+#[test]
+fn follow_fork_stitches_ancestors_and_detects_side_chats() {
+    let temp = copied_fixture_home();
+    let parent_id = "1111aaaa-1111-4111-8111-111111111111";
+    let side_id = "2222bbbb-2222-4222-8222-222222222222";
+
+    let parent_kept = format!(
+        concat!(
+            "{{\"timestamp\":\"2026-11-20T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{parent}\",\"timestamp\":\"2026-11-20T10:00:00Z\",\"cwd\":\"/workspace/forked\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\",\"thread_source\":\"user\",\"history_mode\":\"paginated\"}}}}\n",
+            "{{\"timestamp\":\"2026-11-20T10:00:01Z\",\"type\":\"turn_context\",\"payload\":{{\"turn_id\":\"p-turn-1\",\"cwd\":\"/workspace/forked\"}}}}\n",
+            "{{\"timestamp\":\"2026-11-20T10:00:02Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"parent inherited question\"}}]}}}}\n",
+            "{{\"timestamp\":\"2026-11-20T10:00:03Z\",\"type\":\"compacted\",\"payload\":{{\"message\":\"\",\"window_number\":1,\"replacement_history\":[{{}}]}}}}\n",
+            "{{\"timestamp\":\"2026-11-20T10:00:04Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"parent inherited answer\"}}]}}}}\n"
+        ),
+        parent = parent_id
+    );
+    let fork_cutoff = parent_kept.len();
+    let parent_after_fork = "{\"timestamp\":\"2026-11-20T10:05:00Z\",\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"p-turn-2\",\"cwd\":\"/workspace/forked\"}}\n{\"timestamp\":\"2026-11-20T10:05:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"parent post-fork question that must not leak\"}]}}\n";
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/20/rollout-2026-11-20T10-00-00-{parent_id}.jsonl"),
+        &format!("{parent_kept}{parent_after_fork}"),
+    );
+
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/20/rollout-2026-11-20T10-02-00-{side_id}.jsonl"),
+        &format!(
+            concat!(
+                "{{\"timestamp\":\"2026-11-20T10:02:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{side}\",\"forked_from_id\":\"{parent}\",\"forked_from_ordinal_exclusive\":5,\"history_mode\":\"paginated\",\"history_base\":{{\"thread_id\":\"{parent}\",\"end_ordinal_exclusive\":5,\"end_byte_offset\":{cutoff}}},\"timestamp\":\"2026-11-20T10:02:00Z\",\"cwd\":\"/workspace/forked\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\",\"thread_source\":\"user\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-20T10:02:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"Side conversation boundary.\\n\\nEverything before this boundary is inherited history.\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-20T10:02:02Z\",\"type\":\"turn_context\",\"payload\":{{\"turn_id\":\"s-turn-1\",\"cwd\":\"/workspace/forked\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-20T10:02:03Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"quick side question\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-20T10:02:05Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"quick side answer\"}}]}}}}\n"
+            ),
+            side = side_id,
+            parent = parent_id,
+            cutoff = fork_cutoff
+        ),
+    );
+
+    let (status, _sync, _stderr) = run_json(&temp, &["--json", "sync"]);
+    assert_eq!(status, 0);
+
+    // Default overview on side chat shows only own turns, marks is_side_chat, and flags omitted inherited history
+    let (status, ov_default, _stderr) =
+        run_json(&temp, &["--json", "threads", "overview", side_id]);
+    assert_eq!(status, 0);
+    assert_eq!(ov_default["data"]["thread"]["is_side_chat"], true);
+    assert_eq!(ov_default["data"]["turn_count"], 1);
+    assert_eq!(
+        ov_default["data"]["turns"][0]["user_preview"],
+        "quick side question"
+    );
+    assert_eq!(ov_default["data"]["inherited_history"]["omitted"], true);
+    assert_eq!(ov_default["data"]["inherited_history"]["included"], false);
+
+    // --follow-fork stitches parent turns up to fork_cutoff and preserves owner message IDs
+    let (status, ov_fork, _stderr) = run_json(
+        &temp,
+        &["--json", "threads", "overview", side_id, "--follow-fork"],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(ov_fork["data"]["turn_count"], 2);
+    assert_eq!(ov_fork["data"]["inherited_history"]["included"], true);
+    assert_eq!(ov_fork["data"]["inherited_history"]["omitted"], false);
+    assert_eq!(ov_fork["data"]["turns"][0]["inherited"], true);
+    assert_eq!(ov_fork["data"]["turns"][0]["source_thread_id"], parent_id);
+    assert_eq!(
+        ov_fork["data"]["turns"][0]["user_preview"],
+        "parent inherited question"
+    );
+    assert_eq!(
+        ov_fork["data"]["turns"][0]["user_message_id"],
+        format!("{parent_id}@{parent_id}:m:1")
+    );
+    assert_eq!(
+        ov_fork["data"]["turns"][1]["user_message_id"],
+        format!("{side_id}:m:1")
+    );
+    assert_eq!(ov_fork["data"]["compactions"].as_array().unwrap().len(), 1);
+    assert_eq!(ov_fork["data"]["compactions"][0]["inherited"], true);
+
+    // Parent overview lists the side chat in forked_children
+    let (status, parent_ov, _stderr) =
+        run_json(&temp, &["--json", "threads", "overview", parent_id]);
+    assert_eq!(status, 0);
+    let children = parent_ov["data"]["forked_children"].as_array().unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0]["thread_id"], side_id);
+    assert_eq!(children[0]["is_side_chat"], true);
+
+    // messages list --thread --follow-fork includes inherited messages without post-fork tail
+    let (status, msgs, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "messages",
+            "list",
+            "--thread",
+            side_id,
+            "--follow-fork",
+            "--order",
+            "asc",
+        ],
+    );
+    assert_eq!(status, 0);
+    let items = msgs["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0]["text"], "parent inherited question");
+    assert_eq!(items[0]["inherited"], true);
+    assert_eq!(items[2]["text"], "quick side question");
+}
+
+#[test]
+fn overview_and_timeline_handle_replies_commentary_dedupe_and_overflow() {
+    let temp = copied_fixture_home();
+    let tid = "3333cccc-3333-4333-8333-333333333333";
+
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/28/rollout-2026-11-28T12-00-00-{tid}.jsonl"),
+        &format!(
+            concat!(
+                "{{\"timestamp\":\"2026-11-28T12:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{tid}\",\"timestamp\":\"2026-11-28T12:00:00Z\",\"cwd\":\"/workspace/edge\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T12:00:01Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"t1\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T12:00:01Z\",\"type\":\"turn_context\",\"payload\":{{\"turn_id\":\"t1\",\"cwd\":\"/workspace/edge\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T12:00:02Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"initial prompt\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T12:00:03Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":[{{\"type\":\"output_text\",\"text\":\"Same summary line\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T12:00:04Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"<send_user_message_question_reply>[{{\\\"question\\\":\\\"Proceed?\\\",\\\"answer\\\":\\\"Yes\\\"}}]</send_user_message_question_reply>\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T12:00:05Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"Same summary line\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T12:01:00Z\",\"type\":\"turn_context\",\"payload\":{{\"turn_id\":\"t2\",\"cwd\":\"/workspace/edge\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T12:01:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"interrupted prompt\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T12:01:02Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":[{{\"type\":\"output_text\",\"text\":\"Still investigating...\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T12:01:03Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"turn_aborted\",\"reason\":\"interrupted\"}}}}\n"
+            ),
+            tid = tid
+        ),
+    );
+
+    let (status, _sync, _stderr) = run_json(&temp, &["--json", "sync"]);
+    assert_eq!(status, 0);
+
+    let (status, ov, _stderr) = run_json(&temp, &["--json", "threads", "overview", tid]);
+    assert_eq!(status, 0);
+    assert_eq!(ov["data"]["turn_count"], 2);
+    let turns = ov["data"]["turns"].as_array().unwrap();
+    assert_eq!(turns[0]["user_preview"], "initial prompt");
+    assert_eq!(turns[0]["final_answer_preview"], "Same summary line");
+    assert_eq!(turns[0]["commentary_count"], 1);
+    assert_eq!(turns[1]["user_preview"], "interrupted prompt");
+    assert!(turns[1].get("final_answer_preview").is_none());
+    assert_eq!(turns[1]["commentary_count"], 1);
+
+    let (status, finals, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "messages",
+            "list",
+            "--thread",
+            tid,
+            "--phase",
+            "final_answer",
+        ],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(finals["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(finals["data"]["items"][0]["text"], "Same summary line");
+
+    let (status, tl, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "threads",
+            "timeline",
+            tid,
+            "--around",
+            &format!("{tid}:m:1"),
+            "--window",
+            "0",
+        ],
+    );
+    assert_eq!(status, 0);
+    let groups = tl["data"]["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["turn_id"], "t1");
+    assert!(
+        groups[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["text"] == "initial prompt")
+    );
+
+    let max_u = usize::MAX.to_string();
+    let (status, ov_max, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "threads",
+            "overview",
+            tid,
+            "--cursor",
+            "1",
+            "--max-turns",
+            &max_u,
+        ],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(ov_max["data"]["turns"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn review_edge_cases_direct_filters_utf8_duplicates_corruption_and_branch_selection() {
+    let temp = copied_fixture_home();
+
+    // 1. Direct-read messages list enforces --project filter with same semantics as indexed path
+    let (status, unknown_proj, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "--no-sync",
+            "messages",
+            "list",
+            "--thread",
+            THREAD_ONE,
+            "--project",
+            "/unrelated/project",
+        ],
+    );
+    assert_eq!(status, 5);
+    assert_eq!(unknown_proj["error"]["code"], "not_found");
+
+    let (status, wrong_proj, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "--no-sync",
+            "messages",
+            "list",
+            "--thread",
+            THREAD_ONE,
+            "--project",
+            PROJECT_IDEAS_SLUG,
+        ],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(wrong_proj["data"]["items"].as_array().unwrap().len(), 0);
+
+    let (status, _sync, _stderr) = run_json(&temp, &["--json", "sync"]);
+    assert_eq!(status, 0);
+
+    // 2. --no-sync messages list --thread falls back to archive when new thread is not yet indexed
+    let new_tid = "4444dddd-4444-4444-8444-444444444444";
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/29/rollout-2026-11-29T10-00-00-{new_tid}.jsonl"),
+        &format!(
+            "{{\"timestamp\":\"2026-11-29T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{new_tid}\",\"timestamp\":\"2026-11-29T10:00:00Z\",\"cwd\":\"/workspace/new\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n{{\"timestamp\":\"2026-11-29T10:00:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"fresh unindexed question\"}}]}}}}\n"
+        ),
+    );
+    let (status, fresh_msgs, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "--no-sync",
+            "messages",
+            "list",
+            "--thread",
+            new_tid,
+        ],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(fresh_msgs["meta"]["direct_read"], true);
+    assert_eq!(fresh_msgs["data"]["items"].as_array().unwrap().len(), 1);
+
+    // 3. Multibyte UTF-8 filename crossing 73-byte suffix boundary must not panic
+    let utf8_tid = "5555eeee-5555-4555-8555-555555555555";
+    write_session(
+        &temp,
+        &format!(
+            "sessions/2026/11/29/한글파일이름테스트가나다라마바사아자차카타파하-{utf8_tid}.jsonl"
+        ),
+        &format!(
+            "{{\"timestamp\":\"2026-11-29T10:05:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{utf8_tid}\",\"timestamp\":\"2026-11-29T10:05:00Z\",\"cwd\":\"/workspace/utf8\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n{{\"timestamp\":\"2026-11-29T10:05:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"utf8 filename ok\"}}]}}}}\n"
+        ),
+    );
+
+    // 4. Duplicate copy of same segment in both sessions/ and archived_sessions/
+    let dup_tid = "6666ffff-6666-4666-8666-666666666666";
+    let dup_body = format!(
+        "{{\"timestamp\":\"2026-11-29T11:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{dup_tid}\",\"timestamp\":\"2026-11-29T11:00:00Z\",\"cwd\":\"/workspace/dup\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n{{\"timestamp\":\"2026-11-29T11:00:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"duplicated segment\"}}]}}}}\n"
+    );
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/29/rollout-2026-11-29T11-00-00-{dup_tid}.jsonl"),
+        &dup_body,
+    );
+    write_session(
+        &temp,
+        &format!("archived_sessions/2026/11/29/rollout-2026-11-29T11-00-00-{dup_tid}.jsonl"),
+        &dup_body,
+    );
+
+    // 5. Partial corruption in child segment preserves readable parent history
+    let corr_tid = "7777aaaa-7777-4777-8777-777777777777";
+    let corr_child = "8888bbbb-8888-4888-8888-888888888888";
+    let parent_ok = format!(
+        "{{\"timestamp\":\"2026-11-29T12:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{corr_tid}\",\"timestamp\":\"2026-11-29T12:00:00Z\",\"cwd\":\"/workspace/corr\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\",\"history_mode\":\"paginated\"}}}}\n{{\"timestamp\":\"2026-11-29T12:00:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"preserved parent message\"}}]}}}}\n"
+    );
+    let parent_len = parent_ok.len();
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/29/rollout-2026-11-29T12-00-00-{corr_tid}.jsonl"),
+        &parent_ok,
+    );
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/29/rollout-2026-11-29T12-01-00-{corr_tid}_{corr_child}.jsonl"),
+        &format!(
+            "{{\"timestamp\":\"2026-11-29T12:01:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{corr_tid}\",\"timestamp\":\"2026-11-29T12:01:00Z\",\"cwd\":\"/workspace/corr\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\",\"history_mode\":\"paginated\",\"history_base\":{{\"thread_id\":\"{corr_tid}\",\"end_ordinal_exclusive\":2,\"end_byte_offset\":{parent_len}}}}}}}\nnot-valid-json\n"
+        ),
+    );
+
+    // 6. Active leaf selected by persisted JSONL timestamp even when abandoned leaf has newer mtime
+    let mtime_tid = "9999aaaa-9999-4999-8999-999999999999";
+    let active_seg = "9999bbbb-9999-4999-8999-999999999999";
+    let abandoned_seg = "9999cccc-9999-4999-8999-999999999999";
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/29/rollout-2026-11-29T15-00-00-{mtime_tid}_{active_seg}.jsonl"),
+        &format!(
+            "{{\"timestamp\":\"2026-11-29T15:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{mtime_tid}\",\"timestamp\":\"2026-11-29T15:00:00Z\",\"cwd\":\"/workspace/mtime\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n{{\"timestamp\":\"2026-11-29T15:05:00Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"true newer active branch\"}}]}}}}\n"
+        ),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    write_session(
+        &temp,
+        &format!(
+            "sessions/2026/11/29/rollout-2026-11-29T14-00-00-{mtime_tid}_{abandoned_seg}.jsonl"
+        ),
+        &format!(
+            "{{\"timestamp\":\"2026-11-29T14:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{mtime_tid}\",\"timestamp\":\"2026-11-29T14:00:00Z\",\"cwd\":\"/workspace/mtime\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n{{\"timestamp\":\"2026-11-29T14:01:00Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"older restored abandoned branch\"}}]}}}}\n"
+        ),
+    );
+
+    let (status, _sync2, _stderr) = run_json(&temp, &["--json", "sync"]);
+    assert_eq!(status, 0);
+
+    let (status, dup_br, _stderr) = run_json(&temp, &["--json", "threads", "branches", dup_tid]);
+    assert_eq!(status, 0);
+    assert_eq!(dup_br["data"]["active_chain"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        dup_br["data"]["abandoned_segments"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let (status, corr_rd, _stderr) = run_json(&temp, &["--json", "threads", "read", corr_tid]);
+    assert_eq!(status, 0);
+    assert_eq!(corr_rd["data"]["thread"]["has_incomplete_history"], true);
+    assert_eq!(corr_rd["data"]["thread"]["message_count"], 1);
+    let (status, corr_br, _stderr) = run_json(&temp, &["--json", "threads", "branches", corr_tid]);
+    assert_eq!(status, 0);
+    assert_eq!(
+        corr_br["data"]["active_chain"][0]["effective_read_byte_limit"],
+        parent_len
+    );
+    assert_eq!(
+        corr_br["data"]["active_chain"][1]["base_end_byte_offset"],
+        parent_len
+    );
+
+    let (status, mtime_rd, _stderr) = run_json(&temp, &["--json", "threads", "read", mtime_tid]);
+    assert_eq!(status, 0);
+    assert_eq!(mtime_rd["data"]["thread"]["active_segment_id"], active_seg);
+}
+
+#[test]
+fn v2_review_regressions_fork_ids_subagent_turns_corrupt_and_tail_timestamp() {
+    let temp = copied_fixture_home();
+
+    // 1. Rewound parent + child --follow-fork uses branch-aware inherited IDs that never alias canonical parent IDs
+    let parent_id = "aaaa1111-1111-4111-8111-111111111111";
+    let old_seg = "aaaa2222-1111-4111-8111-111111111111";
+    let new_seg = "aaaa3333-1111-4111-8111-111111111111";
+    let child_id = "aaaa4444-1111-4111-8111-111111111111";
+
+    let old_branch_body = format!(
+        concat!(
+            "{{\"timestamp\":\"2026-11-25T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{parent}\",\"timestamp\":\"2026-11-25T10:00:00Z\",\"cwd\":\"/workspace/rewind\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\",\"history_mode\":\"paginated\"}}}}\n",
+            "{{\"timestamp\":\"2026-11-25T10:00:01Z\",\"type\":\"turn_context\",\"payload\":{{\"turn_id\":\"old-t1\",\"cwd\":\"/workspace/rewind\"}}}}\n",
+            "{{\"timestamp\":\"2026-11-25T10:00:02Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"original pre-rewind prompt\"}}]}}}}\n",
+            "{{\"timestamp\":\"2026-11-25T10:00:03Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"original pre-rewind answer\"}}]}}}}\n"
+        ),
+        parent = parent_id
+    );
+    let old_cutoff = old_branch_body.len();
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/25/rollout-2026-11-25T10-00-00-{parent_id}_{old_seg}.jsonl"),
+        &old_branch_body,
+    );
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/25/rollout-2026-11-25T10-05-00-{parent_id}_{new_seg}.jsonl"),
+        &format!(
+            concat!(
+                "{{\"timestamp\":\"2026-11-25T10:05:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{parent}\",\"timestamp\":\"2026-11-25T10:05:00Z\",\"cwd\":\"/workspace/rewind\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\",\"history_mode\":\"paginated\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-25T10:05:01Z\",\"type\":\"turn_context\",\"payload\":{{\"turn_id\":\"new-t1\",\"cwd\":\"/workspace/rewind\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-25T10:05:02Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"rewound replacement prompt\"}}]}}}}\n"
+            ),
+            parent = parent_id
+        ),
+    );
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/25/rollout-2026-11-25T10-02-00-{child_id}.jsonl"),
+        &format!(
+            concat!(
+                "{{\"timestamp\":\"2026-11-25T10:02:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{child}\",\"forked_from_id\":\"{parent}\",\"forked_from_ordinal_exclusive\":4,\"history_mode\":\"paginated\",\"history_base\":{{\"thread_id\":\"{old_seg}\",\"end_ordinal_exclusive\":4,\"end_byte_offset\":{cutoff}}},\"timestamp\":\"2026-11-25T10:02:00Z\",\"cwd\":\"/workspace/rewind\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-25T10:02:01Z\",\"type\":\"turn_context\",\"payload\":{{\"turn_id\":\"child-t1\",\"cwd\":\"/workspace/rewind\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-25T10:02:02Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"child follow up\"}}]}}}}\n"
+            ),
+            child = child_id,
+            parent = parent_id,
+            old_seg = old_seg,
+            cutoff = old_cutoff
+        ),
+    );
+
+    // 2. Identical user prompts in different explicit turns must not be deduplicated
+    let dup_turn_tid = "bbbb1111-2222-4222-8222-222222222222";
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/25/rollout-2026-11-25T11-00-00-{dup_turn_tid}.jsonl"),
+        &format!(
+            concat!(
+                "{{\"timestamp\":\"2026-11-25T11:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{tid}\",\"timestamp\":\"2026-11-25T11:00:00Z\",\"cwd\":\"/workspace/turns\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-25T11:00:01Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"turn_id\":\"turn-A\",\"message\":\"retry please\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-25T11:00:02Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"answer A\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-25T11:00:03Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"turn_id\":\"turn-B\",\"message\":\"retry please\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-25T11:00:04Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"answer B\"}}]}}}}\n"
+            ),
+            tid = dup_turn_tid
+        ),
+    );
+
+    // 3. Corrupt ancestor JSONL keeps child readable under --follow-fork with has_incomplete_history
+    let bad_anc_id = "cccc1111-3333-4333-8333-333333333333";
+    let bad_anc_child = "cccc2222-3333-4333-8333-333333333333";
+    let bad_anc_body = format!(
+        "{{\"timestamp\":\"2026-11-25T12:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{anc}\",\"timestamp\":\"2026-11-25T12:00:00Z\",\"cwd\":\"/workspace/corrupt-anc\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n{{not-valid-json\n",
+        anc = bad_anc_id
+    );
+    let bad_anc_len = bad_anc_body.len();
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/25/rollout-2026-11-25T12-00-00-{bad_anc_id}.jsonl"),
+        &bad_anc_body,
+    );
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/25/rollout-2026-11-25T12-01-00-{bad_anc_child}.jsonl"),
+        &format!(
+            concat!(
+                "{{\"timestamp\":\"2026-11-25T12:01:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{child}\",\"forked_from_id\":\"{anc}\",\"history_base\":{{\"thread_id\":\"{anc}\",\"end_ordinal_exclusive\":2,\"end_byte_offset\":{cutoff}}},\"timestamp\":\"2026-11-25T12:01:00Z\",\"cwd\":\"/workspace/corrupt-anc\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-25T12:01:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"child still readable\"}}]}}}}\n"
+            ),
+            child = bad_anc_child,
+            anc = bad_anc_id,
+            cutoff = bad_anc_len
+        ),
+    );
+
+    // 4. Truncated ancestor file (EOF before declared end_byte_offset) sets has_incomplete_history
+    let trunc_anc_id = "dddd1111-4444-4444-8444-444444444444";
+    let trunc_child_id = "dddd2222-4444-4444-8444-444444444444";
+    let trunc_anc_body = format!(
+        "{{\"timestamp\":\"2026-11-25T12:10:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{anc}\",\"timestamp\":\"2026-11-25T12:10:00Z\",\"cwd\":\"/workspace/trunc\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n{{\"timestamp\":\"2026-11-25T12:10:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"partial ancestor\"}}]}}}}\n",
+        anc = trunc_anc_id
+    );
+    let oversized_cutoff = trunc_anc_body.len() + 500;
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/25/rollout-2026-11-25T12-10-00-{trunc_anc_id}.jsonl"),
+        &trunc_anc_body,
+    );
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/25/rollout-2026-11-25T12-11-00-{trunc_child_id}.jsonl"),
+        &format!(
+            concat!(
+                "{{\"timestamp\":\"2026-11-25T12:11:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{child}\",\"forked_from_id\":\"{anc}\",\"history_base\":{{\"thread_id\":\"{anc}\",\"end_ordinal_exclusive\":5,\"end_byte_offset\":{cutoff}}},\"timestamp\":\"2026-11-25T12:11:00Z\",\"cwd\":\"/workspace/trunc\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-25T12:11:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"child after truncated ancestor\"}}]}}}}\n"
+            ),
+            child = trunc_child_id,
+            anc = trunc_anc_id,
+            cutoff = oversized_cutoff
+        ),
+    );
+
+    // 5. Trailing JSONL record larger than 64 KiB still ranks active leaf accurately
+    let big_tid = "eeee1111-5555-4555-8555-555555555555";
+    let big_active_seg = "eeee2222-5555-4555-8555-555555555555";
+    let big_older_seg = "eeee3333-5555-4555-8555-555555555555";
+    let big_payload = "x".repeat(80_000);
+    write_session(
+        &temp,
+        &format!(
+            "sessions/2026/11/25/rollout-2026-11-25T13-00-00-{big_tid}_{big_active_seg}.jsonl"
+        ),
+        &format!(
+            "{{\"timestamp\":\"2026-11-25T13:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{big_tid}\",\"timestamp\":\"2026-11-25T13:00:00Z\",\"cwd\":\"/workspace/big\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n{{\"timestamp\":\"2026-11-25T13:10:00Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{big_payload}\"}}]}}}}\n"
+        ),
+    );
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/25/rollout-2026-11-25T13-05-00-{big_tid}_{big_older_seg}.jsonl"),
+        &format!(
+            "{{\"timestamp\":\"2026-11-25T13:05:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{big_tid}\",\"timestamp\":\"2026-11-25T13:05:00Z\",\"cwd\":\"/workspace/big\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n{{\"timestamp\":\"2026-11-25T13:06:00Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"older leaf started later but ended earlier\"}}]}}}}\n"
+        ),
+    );
+
+    let (status, _sync, _stderr) = run_json(&temp, &["--json", "sync"]);
+    assert_eq!(status, 0);
+
+    // Verify 1: branch-aware inherited ID does not alias parent's canonical ID
+    let (status, child_msgs, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "messages",
+            "list",
+            "--thread",
+            child_id,
+            "--follow-fork",
+            "--order",
+            "asc",
+        ],
+    );
+    assert_eq!(status, 0);
+    let items = child_msgs["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["text"], "original pre-rewind prompt");
+    let inherited_id = items[0]["message_id"].as_str().unwrap();
+    assert_eq!(inherited_id, format!("{parent_id}@{old_seg}:m:1"));
+    assert_ne!(inherited_id, format!("{parent_id}:m:1"));
+    let (status, parent_canonical, _stderr) = run_json(
+        &temp,
+        &["--json", "messages", "read", &format!("{parent_id}:m:1")],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(
+        parent_canonical["data"]["message"]["text"],
+        "rewound replacement prompt"
+    );
+    let (status, inherited_read, _stderr) =
+        run_json(&temp, &["--json", "messages", "read", inherited_id]);
+    assert_eq!(status, 5);
+    assert_eq!(inherited_read["error"]["code"], "not_found");
+
+    // Verify 2: subagent --follow-fork preserves tail scoping (no parent-only leak)
+    let (status, sub_msgs, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "messages",
+            "list",
+            "--thread",
+            SUBAGENT_THREAD,
+            "--follow-fork",
+            "--order",
+            "asc",
+        ],
+    );
+    assert_eq!(status, 0);
+    let sub_items = sub_msgs["data"]["items"].as_array().unwrap();
+    assert!(
+        sub_items.iter().all(|item| {
+            !item["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("build a CLI to index and search")
+        }),
+        "subagent --follow-fork leaked embedded parent-only message: {sub_items:?}"
+    );
+
+    // Verify 3: identical prompts with different turn_id stay separate
+    let (status, dup_msgs, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "messages",
+            "list",
+            "--thread",
+            dup_turn_tid,
+            "--order",
+            "asc",
+        ],
+    );
+    assert_eq!(status, 0);
+    let dup_items = dup_msgs["data"]["items"].as_array().unwrap();
+    assert_eq!(dup_items.len(), 4);
+    assert_eq!(dup_items[0]["turn_id"], "turn-A");
+    assert_eq!(dup_items[1]["turn_id"], "turn-A");
+    assert_eq!(dup_items[2]["turn_id"], "turn-B");
+    assert_eq!(dup_items[3]["turn_id"], "turn-B");
+
+    // Verify 4: corrupt ancestor still keeps child readable
+    let (status, bad_ov, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "threads",
+            "overview",
+            bad_anc_child,
+            "--follow-fork",
+        ],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(bad_ov["data"]["thread"]["has_incomplete_history"], true);
+    assert_eq!(bad_ov["data"]["turn_count"], 1);
+    assert_eq!(
+        bad_ov["data"]["turns"][0]["user_preview"],
+        "child still readable"
+    );
+
+    // Verify 5: truncated ancestor marks has_incomplete_history
+    let (status, trunc_ov, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "threads",
+            "overview",
+            trunc_child_id,
+            "--follow-fork",
+        ],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(trunc_ov["data"]["thread"]["has_incomplete_history"], true);
+    assert_eq!(trunc_ov["data"]["turn_count"], 2);
+
+    // Verify 6: >64KiB trailing record wins active leaf selection
+    let (status, big_rd, _stderr) = run_json(&temp, &["--json", "threads", "read", big_tid]);
+    assert_eq!(status, 0);
+    assert_eq!(
+        big_rd["data"]["thread"]["active_segment_id"],
+        big_active_seg
+    );
+}
+
+#[test]
+fn v2_review_regressions_exclusions_direct_reads_and_long_fork_timeline_anchor() {
+    let temp = copied_fixture_home();
+
+    // 1. Direct-read project ambiguity check matches indexed behavior without an index
+    let (status, ambig, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "--no-sync",
+            "messages",
+            "list",
+            "--thread",
+            THREAD_ONE,
+            "--project",
+            "/workspace",
+        ],
+    );
+    assert_eq!(status, 6);
+    assert_eq!(ambig["error"]["code"], "ambiguous");
+
+    // 2. Direct-read threads branches & overview discover forked_children without an index
+    let parent_id = "f1111111-1111-4111-8111-111111111111";
+    let parent_seg2 = "f1112222-1111-4111-8111-111111111111";
+    let side_id = "f2222222-2222-4222-8222-222222222222";
+    let mut parent_lines = String::new();
+    parent_lines.push_str(&format!(
+        "{{\"timestamp\":\"2026-11-26T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{parent_id}\",\"timestamp\":\"2026-11-26T10:00:00Z\",\"cwd\":\"/workspace/longfork\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\",\"history_mode\":\"paginated\"}}}}\n"
+    ));
+    // Emit >90 events in parent before fork cutoff so inherited prefix exceeds default 80-event page
+    for i in 1..=35 {
+        parent_lines.push_str(&format!(
+            "{{\"timestamp\":\"2026-11-26T10:00:{:02}Z\",\"type\":\"turn_context\",\"payload\":{{\"turn_id\":\"p-turn-{i}\",\"cwd\":\"/workspace/longfork\"}}}}\n",
+            i % 60
+        ));
+        parent_lines.push_str(&format!(
+            "{{\"timestamp\":\"2026-11-26T10:00:{:02}Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"parent bulk prompt {i}\"}}]}}}}\n",
+            i % 60
+        ));
+        parent_lines.push_str(&format!(
+            "{{\"timestamp\":\"2026-11-26T10:00:{:02}Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"parent bulk answer {i}\"}}]}}}}\n",
+            i % 60
+        ));
+    }
+    let parent_cutoff = parent_lines.len();
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/26/rollout-2026-11-26T10-00-00-{parent_id}.jsonl"),
+        &parent_lines,
+    );
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/26/rollout-2026-11-26T10-05-00-{parent_id}_{parent_seg2}.jsonl"),
+        &format!(
+            concat!(
+                "{{\"timestamp\":\"2026-11-26T10:05:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{parent}\",\"timestamp\":\"2026-11-26T10:05:00Z\",\"cwd\":\"/workspace/longfork\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\",\"history_mode\":\"paginated\",\"history_base\":{{\"thread_id\":\"{parent}\",\"end_ordinal_exclusive\":106,\"end_byte_offset\":{cutoff}}}}}}}\n",
+                "{{\"timestamp\":\"2026-11-26T10:05:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"unique_segment_exclude_needle\"}}]}}}}\n"
+            ),
+            parent = parent_id,
+            cutoff = parent_cutoff
+        ),
+    );
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/26/rollout-2026-11-26T10-02-00-{side_id}.jsonl"),
+        &format!(
+            concat!(
+                "{{\"timestamp\":\"2026-11-26T10:02:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{side}\",\"forked_from_id\":\"{parent}\",\"forked_from_ordinal_exclusive\":106,\"history_mode\":\"paginated\",\"history_base\":{{\"thread_id\":\"{parent}\",\"end_ordinal_exclusive\":106,\"end_byte_offset\":{cutoff}}},\"timestamp\":\"2026-11-26T10:02:00Z\",\"cwd\":\"/workspace/longfork\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-26T10:02:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"Side conversation boundary.\\n\\nEverything before this boundary is inherited history.\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-26T10:02:02Z\",\"type\":\"turn_context\",\"payload\":{{\"turn_id\":\"child-anchor-turn\",\"cwd\":\"/workspace/longfork\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-26T10:02:03Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"target child question\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-26T10:02:04Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"target child answer\"}}]}}}}\n"
+            ),
+            side = side_id,
+            parent = parent_id,
+            cutoff = parent_cutoff
+        ),
+    );
+
+    // Direct-read branches & overview without an index populate forked_children
+    let (status, br_direct, _stderr) = run_json(
+        &temp,
+        &["--json", "--no-sync", "threads", "branches", parent_id],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(br_direct["meta"]["direct_read"], true);
+    let direct_children = br_direct["data"]["forked_children"].as_array().unwrap();
+    assert_eq!(direct_children.len(), 1);
+    assert_eq!(direct_children[0]["thread_id"], side_id);
+    assert_eq!(direct_children[0]["is_side_chat"], true);
+
+    let (status, ov_direct, _stderr) = run_json(
+        &temp,
+        &["--json", "--no-sync", "threads", "overview", parent_id],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(ov_direct["meta"]["direct_read"], true);
+    assert_eq!(
+        ov_direct["data"]["forked_children"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 3. Long inherited prefix (>80 events) still locates child turn with --around --follow-fork
+    let (status, tl, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "--no-sync",
+            "threads",
+            "timeline",
+            side_id,
+            "--follow-fork",
+            "--around",
+            &format!("{side_id}:m:1"),
+            "--window",
+            "1",
+        ],
+    );
+    assert_eq!(status, 0);
+    let groups = tl["data"]["groups"].as_array().unwrap();
+    assert!(
+        groups.iter().any(|g| g["turn_id"] == "child-anchor-turn"),
+        "expected child-anchor-turn in timeline groups: {groups:?}"
+    );
+
+    // Sync now so we can test segment-ID exclusions and read-only index fallback
+    let (status, _sync, _stderr) = run_json(&temp, &["--json", "sync"]);
+    assert_eq!(status, 0);
+
+    // 4. --exclude-thread accepts paginated segment UUID and excludes the logical thread
+    let (status, rec_excl, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "recall",
+            "unique_segment_exclude_needle",
+            "--exclude-thread",
+            &format!("codex://threads/{parent_seg2}"),
+        ],
+    );
+    assert_eq!(status, 0);
+    assert!(
+        rec_excl["data"]["candidates"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let (status, ts_excl, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "threads",
+            "search",
+            "unique_segment_exclude_needle",
+            "--exclude-thread",
+            parent_seg2,
+        ],
+    );
+    assert_eq!(status, 0);
+    assert!(ts_excl["data"]["items"].as_array().unwrap().is_empty());
+
+    // 5. Read-only index fallback on exact misses (without passing --no-sync)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let index_dir = temp.path().join("codex-threads");
+        let index_file = index_dir.join("index.sqlite");
+        fs::set_permissions(&index_file, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&index_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let fresh_tid = "f3333333-3333-4333-8333-333333333333";
+        write_session(
+            &temp,
+            &format!("sessions/2026/11/27/rollout-2026-11-27T10-00-00-{fresh_tid}.jsonl"),
+            &format!(
+                "{{\"timestamp\":\"2026-11-27T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{fresh_tid}\",\"timestamp\":\"2026-11-27T10:00:00Z\",\"cwd\":\"/workspace/ro\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n{{\"timestamp\":\"2026-11-27T10:00:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"created while index is readonly\"}}]}}}}\n"
+            ),
+        );
+
+        let (status, ro_rd, _stderr) = run_json(&temp, &["--json", "threads", "read", fresh_tid]);
+        let (status_ov, ro_ov, _stderr) =
+            run_json(&temp, &["--json", "threads", "overview", fresh_tid]);
+        let (status_ml, ro_ml, _stderr) = run_json(
+            &temp,
+            &["--json", "messages", "list", "--thread", fresh_tid],
+        );
+
+        // Restore write permissions before assertions so TempDir cleanup always succeeds
+        fs::set_permissions(&index_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&index_file, fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert_eq!(status, 0);
+        assert_eq!(ro_rd["meta"]["direct_read"], true);
+        assert_eq!(status_ov, 0);
+        assert_eq!(ro_ov["meta"]["direct_read"], true);
+        assert_eq!(status_ml, 0);
+        assert_eq!(ro_ml["meta"]["direct_read"], true);
+        assert_eq!(ro_ml["data"]["items"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn v3_review_regressions_cutoffs_fork_reset_commentary_ordering_moved_paths_and_phases() {
+    let temp = copied_fixture_home();
+
+    // 1a. Ordinal-only history_base cutoff enforces end_ordinal_exclusive without leaking post-cutoff records
+    let ord_parent = "10101010-1111-4111-8111-111111111111";
+    let ord_child = "10101010-2222-4222-8222-222222222222";
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/28/rollout-2026-11-28T09-00-00-{ord_parent}.jsonl"),
+        &format!(
+            concat!(
+                "{{\"timestamp\":\"2026-11-28T09:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{p}\",\"timestamp\":\"2026-11-28T09:00:00Z\",\"cwd\":\"/workspace/v3\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T09:00:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"kept before ordinal cutoff\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T09:00:02Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"must NOT appear after ordinal cutoff\"}}]}}}}\n"
+            ),
+            p = ord_parent
+        ),
+    );
+    // Child also repeats the exact same user prompt BEFORE any turn marker (tests P2 #2 fork boundary reset!)
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/28/rollout-2026-11-28T09-01-00-{ord_child}.jsonl"),
+        &format!(
+            concat!(
+                "{{\"timestamp\":\"2026-11-28T09:01:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{c}\",\"forked_from_id\":\"{p}\",\"history_base\":{{\"thread_id\":\"{p}\",\"end_ordinal_exclusive\":2}},\"timestamp\":\"2026-11-28T09:01:00Z\",\"cwd\":\"/workspace/v3\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T09:01:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"kept before ordinal cutoff\"}}]}}}}\n"
+            ),
+            c = ord_child,
+            p = ord_parent
+        ),
+    );
+
+    // 1b. Byte cutoff straddling a record rejects that record and marks has_incomplete_history
+    let straddle_parent = "20202020-1111-4111-8111-111111111111";
+    let straddle_child = "20202020-2222-4222-8222-222222222222";
+    let line1 = format!(
+        "{{\"timestamp\":\"2026-11-28T09:10:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{straddle_parent}\",\"timestamp\":\"2026-11-28T09:10:00Z\",\"cwd\":\"/workspace/v3\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n"
+    );
+    let line2 = "{\"timestamp\":\"2026-11-28T09:10:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"straddled record must not surface\"}]}}\n";
+    let mid_cutoff = line1.len() + 20;
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/28/rollout-2026-11-28T09-10-00-{straddle_parent}.jsonl"),
+        &format!("{line1}{line2}"),
+    );
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/28/rollout-2026-11-28T09-11-00-{straddle_child}.jsonl"),
+        &format!(
+            concat!(
+                "{{\"timestamp\":\"2026-11-28T09:11:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{c}\",\"forked_from_id\":\"{p}\",\"history_base\":{{\"thread_id\":\"{p}\",\"end_byte_offset\":{cutoff}}},\"timestamp\":\"2026-11-28T09:11:00Z\",\"cwd\":\"/workspace/v3\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T09:11:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"straddle child prompt\"}}]}}}}\n"
+            ),
+            c = straddle_child,
+            p = straddle_parent,
+            cutoff = mid_cutoff
+        ),
+    );
+
+    // 3. Missing grandparent segment sets has_incomplete_history even when parent is present
+    let missing_gp = "30303030-0000-4000-8000-000000000000";
+    let mid_parent = "30303030-1111-4111-8111-111111111111";
+    let grand_child = "30303030-2222-4222-8222-222222222222";
+    let mid_body = format!(
+        "{{\"timestamp\":\"2026-11-28T09:20:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{mid_parent}\",\"forked_from_id\":\"{missing_gp}\",\"history_base\":{{\"thread_id\":\"{missing_gp}\",\"end_ordinal_exclusive\":2}},\"timestamp\":\"2026-11-28T09:20:00Z\",\"cwd\":\"/workspace/v3\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n{{\"timestamp\":\"2026-11-28T09:20:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"mid parent message\"}}]}}}}\n"
+    );
+    let mid_len = mid_body.len();
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/28/rollout-2026-11-28T09-20-00-{mid_parent}.jsonl"),
+        &mid_body,
+    );
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/28/rollout-2026-11-28T09-21-00-{grand_child}.jsonl"),
+        &format!(
+            concat!(
+                "{{\"timestamp\":\"2026-11-28T09:21:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{c}\",\"forked_from_id\":\"{p}\",\"history_base\":{{\"thread_id\":\"{p}\",\"end_byte_offset\":{cutoff}}},\"timestamp\":\"2026-11-28T09:21:00Z\",\"cwd\":\"/workspace/v3\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T09:21:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"grandchild message\"}}]}}}}\n"
+            ),
+            c = grand_child,
+            p = mid_parent,
+            cutoff = mid_len
+        ),
+    );
+
+    // 4. Repeated identical commentary before and after tool call in one turn keeps both messages
+    let rep_tid = "40404040-1111-4111-8111-111111111111";
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/28/rollout-2026-11-28T09-30-00-{rep_tid}.jsonl"),
+        &format!(
+            concat!(
+                "{{\"timestamp\":\"2026-11-28T09:30:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{tid}\",\"timestamp\":\"2026-11-28T09:30:00Z\",\"cwd\":\"/workspace/v3\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T09:30:01Z\",\"type\":\"turn_context\",\"payload\":{{\"turn_id\":\"rep-t1\",\"cwd\":\"/workspace/v3\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T09:30:02Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"check logs\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T09:30:03Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":[{{\"type\":\"output_text\",\"text\":\"Checking logs now.\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T09:30:04Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call\",\"name\":\"exec_command\",\"arguments\":\"{{\\\"cmd\\\":\\\"ls\\\"}}\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T09:30:05Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"ok\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T09:30:06Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":[{{\"type\":\"output_text\",\"text\":\"Checking logs now.\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T09:30:07Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"All good.\"}}]}}}}\n"
+            ),
+            tid = rep_tid
+        ),
+    );
+
+    // 5. Direct messages list chronological sort puts untimestamped message last (matching SQLite)
+    let unts_tid = "50505050-1111-4111-8111-111111111111";
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/28/rollout-2026-11-28T09-40-00-{unts_tid}.jsonl"),
+        &format!(
+            concat!(
+                "{{\"timestamp\":\"2026-11-28T09:40:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{tid}\",\"timestamp\":\"2026-11-28T09:40:00Z\",\"cwd\":\"/workspace/v3\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T09:40:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"timestamped newest message\"}}]}}}}\n",
+                "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"untimestamped trailing message\"}}]}}}}\n"
+            ),
+            tid = unts_tid
+        ),
+    );
+
+    // 8. Direct forked_children ranks by last persisted activity (older header with newer activity wins)
+    let rank_parent = "60606060-0000-4000-8000-000000000000";
+    let rank_child_older_active = "60606060-1111-4111-8111-111111111111";
+    let rank_child_newer_idle = "60606060-2222-4222-8222-222222222222";
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/28/rollout-2026-11-28T08-00-00-{rank_parent}.jsonl"),
+        &format!(
+            "{{\"timestamp\":\"2026-11-28T08:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{rank_parent}\",\"timestamp\":\"2026-11-28T08:00:00Z\",\"cwd\":\"/workspace/v3\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n"
+        ),
+    );
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/28/rollout-2026-11-28T08-01-00-{rank_child_older_active}.jsonl"),
+        &format!(
+            concat!(
+                "{{\"timestamp\":\"2026-11-28T08:01:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{c}\",\"forked_from_id\":\"{p}\",\"timestamp\":\"2026-11-28T08:01:00Z\",\"cwd\":\"/workspace/v3\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T11:00:00Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"late activity in older child\"}}]}}}}\n"
+            ),
+            c = rank_child_older_active,
+            p = rank_parent
+        ),
+    );
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/28/rollout-2026-11-28T08-05-00-{rank_child_newer_idle}.jsonl"),
+        &format!(
+            "{{\"timestamp\":\"2026-11-28T08:05:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{rank_child_newer_idle}\",\"forked_from_id\":\"{rank_parent}\",\"timestamp\":\"2026-11-28T08:05:00Z\",\"cwd\":\"/workspace/v3\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n"
+        ),
+    );
+
+    // Check direct ordering BEFORE sync
+    let (status, direct_unts, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "--no-sync",
+            "messages",
+            "list",
+            "--thread",
+            unts_tid,
+            "--order",
+            "desc",
+            "--limit",
+            "1",
+        ],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(
+        direct_unts["data"]["items"][0]["text"],
+        "timestamped newest message"
+    );
+
+    // Check direct forked_children activity ranking BEFORE sync
+    let (status, br_rank, _stderr) = run_json(
+        &temp,
+        &["--json", "--no-sync", "threads", "branches", rank_parent],
+    );
+    assert_eq!(status, 0);
+    let direct_children = br_rank["data"]["forked_children"].as_array().unwrap();
+    assert_eq!(direct_children.len(), 2);
+    assert_eq!(direct_children[0]["thread_id"], rank_child_older_active);
+    assert_eq!(direct_children[1]["thread_id"], rank_child_newer_idle);
+
+    // Now sync and verify all indexed + follow-fork assertions
+    let (status, _sync, _stderr) = run_json(&temp, &["--json", "sync"]);
+    assert_eq!(status, 0);
+
+    // Verify 1a & 2: ordinal cutoff honored AND fork boundary resets dedupe state
+    let (status, ord_msgs, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "messages",
+            "list",
+            "--thread",
+            ord_child,
+            "--follow-fork",
+            "--order",
+            "asc",
+        ],
+    );
+    assert_eq!(status, 0);
+    let ord_items = ord_msgs["data"]["items"].as_array().unwrap();
+    assert_eq!(ord_items.len(), 2);
+    assert_eq!(ord_items[0]["text"], "kept before ordinal cutoff");
+    assert_eq!(ord_items[0]["inherited"], true);
+    assert_eq!(ord_items[1]["text"], "kept before ordinal cutoff");
+    assert_eq!(ord_items[1]["message_id"], format!("{ord_child}:m:1"));
+
+    // Verify 1b & 9: straddling byte cutoff rejects straddled record, marks incomplete, and stitched overview marks direct_read: true
+    let (status, straddle_ov, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "threads",
+            "overview",
+            straddle_child,
+            "--follow-fork",
+        ],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(straddle_ov["meta"]["direct_read"], true);
+    assert_eq!(
+        straddle_ov["data"]["thread"]["has_incomplete_history"],
+        true
+    );
+    assert_eq!(straddle_ov["data"]["turn_count"], 1);
+    assert_eq!(
+        straddle_ov["data"]["turns"][0]["user_preview"],
+        "straddle child prompt"
+    );
+
+    // Verify 3: missing grandparent marks has_incomplete_history
+    let (status, gp_ov, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "threads",
+            "overview",
+            grand_child,
+            "--follow-fork",
+        ],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(gp_ov["data"]["thread"]["has_incomplete_history"], true);
+    assert_eq!(gp_ov["data"]["turn_count"], 2);
+
+    // Verify 4: repeated commentary before/after tool call keeps both messages
+    let (status, rep_ov, _stderr) = run_json(&temp, &["--json", "threads", "overview", rep_tid]);
+    assert_eq!(status, 0);
+    assert_eq!(rep_ov["data"]["turns"][0]["commentary_count"], 2);
+    assert_eq!(
+        rep_ov["data"]["turns"][0]["final_answer_preview"],
+        "All good."
+    );
+
+    // Verify 7: THREAD_ONE (unphased message + commentary, no final_answer) has no final_answer_preview
+    let (status, t1_ov, _stderr) = run_json(&temp, &["--json", "threads", "overview", THREAD_ONE]);
+    assert_eq!(status, 0);
+    assert!(
+        t1_ov["data"]["turns"][0]
+            .get("final_answer_preview")
+            .is_none()
+    );
+    assert_eq!(t1_ov["data"]["turns"][0]["commentary_count"], 1);
+
+    // Verify 6: moved source file (sessions -> archived_sessions) still succeeds on --no-sync events read & timeline
+    let old_path = temp.path().join(format!(
+        "sessions/2026/11/28/rollout-2026-11-28T09-30-00-{rep_tid}.jsonl"
+    ));
+    let new_path = temp.path().join(format!(
+        "archived_sessions/2026/11/28/rollout-2026-11-28T09-30-00-{rep_tid}.jsonl"
+    ));
+    fs::create_dir_all(new_path.parent().unwrap()).unwrap();
+    fs::rename(&old_path, &new_path).unwrap();
+
+    let (status, moved_ev, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "--no-sync",
+            "events",
+            "read",
+            rep_tid,
+            "--limit",
+            "5",
+        ],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(moved_ev["meta"]["direct_read"], true);
+    assert_eq!(moved_ev["data"]["items"].as_array().unwrap().len(), 5);
+
+    let (status, moved_tl, _stderr) = run_json(
+        &temp,
+        &["--json", "--no-sync", "threads", "timeline", rep_tid],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(moved_tl["meta"]["direct_read"], true);
+    assert!(!moved_tl["data"]["groups"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn v4_practical_regressions_image_only_turn_repeated_user_and_schema_sync_required() {
+    let temp = copied_fixture_home();
+
+    // 1. Image-only turn (no indexed user text) starts a new overview turn when assistant turn_id changes
+    // 2. Repeated identical user messages ("Continue") in one turn are preserved (only paired event_msg<->response_item deduped)
+    let tid = "70707070-1111-4111-8111-111111111111";
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/28/rollout-2026-11-28T10-00-00-{tid}.jsonl"),
+        &format!(
+            concat!(
+                "{{\"timestamp\":\"2026-11-28T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{tid}\",\"timestamp\":\"2026-11-28T10:00:00Z\",\"cwd\":\"/workspace/v4\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T10:00:01Z\",\"type\":\"turn_context\",\"payload\":{{\"turn_id\":\"v4-t1\",\"cwd\":\"/workspace/v4\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T10:00:02Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"Continue\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T10:00:03Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"Continue\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T10:00:04Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"Turn 1 answer\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T10:01:00Z\",\"type\":\"turn_context\",\"payload\":{{\"turn_id\":\"v4-t2\",\"cwd\":\"/workspace/v4\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T10:01:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,AAA\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-28T10:01:02Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"Turn 2 answer for image\"}}]}}}}\n"
+            ),
+            tid = tid
+        ),
+    );
+
+    let (status, _sync, _stderr) = run_json(&temp, &["--json", "sync"]);
+    assert_eq!(status, 0);
+
+    // Repeated user prompt in same turn kept both messages
+    let (status, user_msgs, _stderr) = run_json(
+        &temp,
+        &[
+            "--json", "messages", "list", "--thread", tid, "--role", "user", "--order", "asc",
+        ],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(user_msgs["data"]["items"].as_array().unwrap().len(), 2);
+
+    // Overview separates turn 1 and image-only turn 2 cleanly
+    let (status, ov, _stderr) = run_json(&temp, &["--json", "threads", "overview", tid]);
+    assert_eq!(status, 0);
+    assert_eq!(ov["data"]["turn_count"], 2);
+    assert_eq!(ov["data"]["turns"][0]["turn_id"], "v4-t1");
+    assert_eq!(
+        ov["data"]["turns"][0]["final_answer_preview"],
+        "Turn 1 answer"
+    );
+    assert_eq!(ov["data"]["turns"][1]["turn_id"], "v4-t2");
+    assert!(ov["data"]["turns"][1].get("user_preview").is_none());
+    assert_eq!(
+        ov["data"]["turns"][1]["final_answer_preview"],
+        "Turn 2 answer for image"
+    );
+
+    // 3. Outdated schema version reports meta.sync_required = true under --no-sync
+    let index_path = temp.path().join("codex-threads/index.sqlite");
+    let conn = Connection::open(&index_path).expect("open sqlite");
+    conn.execute(
+        "UPDATE state SET value = '4' WHERE key = 'schema_version'",
+        [],
+    )
+    .expect("downgrade schema_version");
+    drop(conn);
+
+    let (status, stale_rd, _stderr) =
+        run_json(&temp, &["--json", "--no-sync", "threads", "read", tid]);
+    assert_eq!(status, 0);
+    assert_eq!(stale_rd["meta"]["direct_read"], true);
+    assert_eq!(stale_rd["meta"]["sync_required"], true);
+    assert_eq!(stale_rd["meta"]["stale_index_possible"], true);
 }

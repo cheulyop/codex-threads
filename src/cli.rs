@@ -1,26 +1,32 @@
 use crate::envelope::{Envelope, Meta};
 use crate::error::{AppError, ErrorCode};
 use crate::index;
-use crate::live;
 use crate::paths::ResolvedPaths;
 use clap::{ArgAction, Args, Parser, Subcommand};
 use serde::Serialize;
-use serde_json::{Map, Value, json};
+use serde_json::json;
 use std::env;
 use std::fmt;
-use std::time::Duration;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "codex-threads",
     version,
-    about = "Query local Codex archives and selected live app-server thread operations with stable JSON.",
-    long_about = "Query, search, resolve, and read local Codex thread archives plus selected live app-server thread operations with deterministic JSON, predictable errors, and agent-friendly subcommands.",
-    after_help = "Examples:\n  codex-threads --json sync\n  codex-threads --json doctor\n  codex-threads --json recall \"build a CLI\" --limit-threads 8 --context-window 6\n  codex-threads --json projects list\n  codex-threads --json projects recent --project /Users/me/Projects/sweatshop --limit 5\n  codex-threads --json threads list --project /Users/me/Projects/sweatshop --order asc --limit 1\n  codex-threads --json threads search \"build a CLI\" --limit 20 --include thread,events-summary\n  codex-threads --json threads search \"refactor index\" --project /Users/me/Projects/sweatshop\n  codex-threads --json threads resolve \"tweet idea\"\n  codex-threads --json threads read <thread-id-or-uri>\n  codex-threads --json threads timeline <thread-id-or-uri> --around <message-id> --window 3\n  codex-threads --json messages list --project /Users/me/Projects/sweatshop --role user --order asc --limit 1\n  codex-threads --json messages list --thread <thread-id-or-uri> --order asc --limit 200\n  codex-threads --json messages search \"archive format\" --project /Users/me/Projects/sweatshop --include thread,context,text\n  codex-threads --json messages context <message-id> --before 2 --after 2\n  codex-threads --json events read <thread-id-or-uri> --limit 50\n  codex-threads --json live threads list --limit 5\n  codex-threads --json live threads read <thread-id> --include-turns\n  codex-threads --json live messages send --thread <thread-id> --text \"Continue\" --yes"
+    about = "Read-only retrieval for local Codex session archives with stable JSON.",
+    long_about = "Read-only archive retrieval and analysis for persisted local Codex session records with deterministic JSON, predictable errors, and agent-friendly subcommands. Live task status and lifecycle operations are intentionally outside this CLI's scope.",
+    after_help = "Examples:\n  codex-threads --json sync\n  codex-threads --json doctor\n  codex-threads --json recall \"build a CLI\" --limit-threads 8 --context-window 6\n  codex-threads --json projects list\n  codex-threads --json projects recent --project /Users/me/Projects/sweatshop --limit 5\n  codex-threads --json threads list --project /Users/me/Projects/sweatshop --order asc --limit 1\n  codex-threads --json threads search \"build a CLI\" --limit 20 --include thread,events-summary\n  codex-threads --json threads search \"refactor index\" --project /Users/me/Projects/sweatshop\n  codex-threads --json threads resolve \"tweet idea\"\n  codex-threads --json threads read <thread-id-or-uri>\n  codex-threads --json threads overview <thread-id-or-uri> --max-turns 50 --follow-fork\n  codex-threads --json threads branches <thread-id-or-uri>\n  codex-threads --json threads timeline <thread-id-or-uri> --around <message-id> --window 3\n  codex-threads --json messages list --project /Users/me/Projects/sweatshop --role user --order asc --limit 1\n  codex-threads --json messages list --thread <thread-id-or-uri> --phase final_answer --order asc --limit 200\n  codex-threads --json messages search \"archive format\" --project /Users/me/Projects/sweatshop --include thread,context,text\n  codex-threads --json messages context <message-id> --before 2 --after 2\n  codex-threads --json events read <thread-id-or-uri> --limit 50"
 )]
 pub struct Cli {
     #[arg(long, global = true, action = ArgAction::SetTrue, help = "Emit machine-readable JSON to stdout")]
     json: bool,
+
+    #[arg(
+        long,
+        global = true,
+        action = ArgAction::SetTrue,
+        help = "Skip auto-sync; read from existing index read-only or parse exact thread archives directly"
+    )]
+    no_sync: bool,
 
     #[command(subcommand)]
     command: Command,
@@ -35,19 +41,17 @@ enum Command {
     #[command(about = "Inspect archive discovery, index health, and sync readiness")]
     Doctor,
     #[command(subcommand)]
-    #[command(about = "List indexed projects")]
+    #[command(about = "List projects derived from indexed session archives")]
     Projects(ProjectCommand),
     #[command(subcommand)]
-    #[command(about = "List, search, resolve, and read normalized threads")]
+    #[command(about = "List, search, resolve, and inspect indexed session records")]
     Threads(ThreadCommand),
     #[command(subcommand)]
-    #[command(about = "List, search, and read normalized messages")]
+    #[command(about = "List, search, and inspect indexed archive messages")]
     Messages(MessageCommand),
     #[command(subcommand)]
-    #[command(about = "Read normalized event streams for a thread")]
+    #[command(about = "Inspect indexed event streams from session archives")]
     Events(EventCommand),
-    #[command(about = "Query a live Codex app-server without touching the archive index")]
-    Live(LiveArgs),
     #[command(subcommand)]
     #[command(about = "Inspect index statistics")]
     Index(IndexCommand),
@@ -72,15 +76,19 @@ struct SyncArgs {
 
 #[derive(Debug, Subcommand)]
 enum ThreadCommand {
-    #[command(about = "List normalized top-level threads in chronological order")]
+    #[command(about = "List indexed top-level session records in chronological order")]
     List(ThreadListArgs),
-    #[command(about = "Search normalized top-level threads")]
+    #[command(about = "Search indexed top-level session records")]
     Search(ThreadSearchArgs),
     #[command(about = "Resolve a fuzzy thread reference to one exact thread id")]
     Resolve(ResolveArgs),
-    #[command(about = "Read one exact thread by stable thread id")]
+    #[command(about = "Inspect one indexed session record by stable thread id")]
     Read(ReadThreadArgs),
-    #[command(about = "Read an agent-oriented timeline for one thread")]
+    #[command(about = "Summarize turns, compactions, segments, and fork lineage for one thread")]
+    Overview(OverviewArgs),
+    #[command(about = "Inspect active segment chain and abandoned rewind branches for one thread")]
+    Branches(BranchesArgs),
+    #[command(about = "Inspect an archive-backed timeline for one thread")]
     Timeline(TimelineArgs),
 }
 
@@ -100,50 +108,6 @@ enum MessageCommand {
 enum EventCommand {
     #[command(about = "Read the event stream for one exact thread id")]
     Read(ReadEventsArgs),
-}
-
-#[derive(Debug, Args)]
-struct LiveArgs {
-    #[arg(
-        long,
-        global = true,
-        default_value = "codex",
-        help = "Codex executable used to spawn `codex app-server --stdio`"
-    )]
-    codex_bin: String,
-    #[arg(
-        long,
-        global = true,
-        default_value_t = 30_000,
-        help = "Milliseconds to wait for each app-server response"
-    )]
-    timeout_ms: u64,
-    #[command(subcommand)]
-    command: LiveCommand,
-}
-
-#[derive(Debug, Subcommand)]
-enum LiveCommand {
-    #[command(subcommand)]
-    #[command(about = "List and read threads through app-server")]
-    Threads(LiveThreadCommand),
-    #[command(subcommand)]
-    #[command(about = "Send messages through app-server")]
-    Messages(LiveMessageCommand),
-}
-
-#[derive(Debug, Subcommand)]
-enum LiveThreadCommand {
-    #[command(about = "List stored threads through app-server thread/list")]
-    List(LiveThreadListArgs),
-    #[command(about = "Read one stored thread through app-server thread/read")]
-    Read(LiveThreadReadArgs),
-}
-
-#[derive(Debug, Subcommand)]
-enum LiveMessageCommand {
-    #[command(about = "Send one text message through app-server turn/start")]
-    Send(LiveMessageSendArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -242,6 +206,22 @@ impl fmt::Display for MessageRole {
     }
 }
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum MessagePhase {
+    Commentary,
+    #[value(name = "final_answer", alias = "final-answer")]
+    FinalAnswer,
+}
+
+impl fmt::Display for MessagePhase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Commentary => "commentary",
+            Self::FinalAnswer => "final_answer",
+        })
+    }
+}
+
 #[derive(Debug, Args)]
 struct ThreadListArgs {
     #[arg(
@@ -303,6 +283,12 @@ struct MessageSearchArgs {
         help = "Maximum bytes per included message text"
     )]
     max_text_bytes: usize,
+    #[arg(
+        long,
+        value_enum,
+        help = "Filter by assistant message phase (commentary or final_answer)"
+    )]
+    phase: Option<MessagePhase>,
 }
 
 #[derive(Debug, Args)]
@@ -334,6 +320,18 @@ struct MessageListArgs {
     thread: Option<String>,
     #[arg(long, value_enum, help = "Filter by exact message role")]
     role: Option<MessageRole>,
+    #[arg(
+        long,
+        value_enum,
+        help = "Filter by assistant message phase (commentary or final_answer)"
+    )]
+    phase: Option<MessagePhase>,
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        help = "When --thread is set on a forked thread, prepend inherited ancestor messages up to the fork cutoff"
+    )]
+    follow_fork: bool,
 }
 
 #[derive(Debug, Args)]
@@ -344,7 +342,39 @@ struct ResolveArgs {
 
 #[derive(Debug, Args)]
 struct ReadThreadArgs {
-    #[arg(help = "Stable thread id")]
+    #[arg(help = "Stable thread id, segment id, URI, or rollout path")]
+    thread_id: String,
+}
+
+#[derive(Debug, Args)]
+struct OverviewArgs {
+    #[arg(help = "Stable thread id, segment id, URI, or rollout path")]
+    thread_id: String,
+    #[arg(
+        long,
+        default_value_t = 50,
+        help = "Maximum turns to return (0 for all turns)"
+    )]
+    max_turns: usize,
+    #[arg(long, default_value_t = 0, help = "Turn cursor offset")]
+    cursor: usize,
+    #[arg(
+        long,
+        default_value_t = 600,
+        help = "Maximum bytes per turn user/assistant preview"
+    )]
+    max_text_bytes: usize,
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        help = "Include parent thread metadata when this thread was forked"
+    )]
+    follow_fork: bool,
+}
+
+#[derive(Debug, Args)]
+struct BranchesArgs {
+    #[arg(help = "Stable thread id, segment id, URI, or rollout path")]
     thread_id: String,
 }
 
@@ -382,74 +412,6 @@ struct ReadEventsArgs {
         help = "Maximum number of events to return"
     )]
     limit: usize,
-}
-
-#[derive(Debug, Args)]
-struct LiveThreadListArgs {
-    #[arg(
-        long,
-        default_value_t = 20,
-        help = "Maximum number of live app-server threads to return"
-    )]
-    limit: u32,
-    #[arg(long, help = "Opaque app-server pagination cursor")]
-    cursor: Option<String>,
-    #[arg(
-        long,
-        value_enum,
-        default_value_t = SortOrder::Desc,
-        help = "App-server sort direction"
-    )]
-    order: SortOrder,
-    #[arg(long, allow_hyphen_values = true, help = "Exact cwd filter")]
-    cwd: Option<String>,
-    #[arg(long, help = "Substring filter for extracted thread title")]
-    search_term: Option<String>,
-    #[arg(long, action = ArgAction::SetTrue, help = "Return archived threads")]
-    archived: bool,
-    #[arg(
-        long,
-        action = ArgAction::SetTrue,
-        help = "Ask app-server to read only from its state DB"
-    )]
-    use_state_db_only: bool,
-}
-
-#[derive(Debug, Args)]
-struct LiveThreadReadArgs {
-    #[arg(help = "App-server thread id")]
-    thread_id: String,
-    #[arg(
-        long,
-        action = ArgAction::SetTrue,
-        help = "Include turns and thread items from app-server history"
-    )]
-    include_turns: bool,
-}
-
-#[derive(Debug, Args)]
-struct LiveMessageSendArgs {
-    #[arg(long, help = "App-server thread id to submit the message to")]
-    thread: String,
-    #[arg(long, allow_hyphen_values = true, help = "Text message to submit")]
-    text: String,
-    #[arg(
-        long,
-        help = "Stable client id for the submitted user message; generated when omitted"
-    )]
-    client_user_message_id: Option<String>,
-    #[arg(
-        long,
-        action = ArgAction::SetTrue,
-        help = "Submit and return after turn/start accepts the turn; this is currently the only mode"
-    )]
-    detach: bool,
-    #[arg(
-        long,
-        action = ArgAction::SetTrue,
-        help = "Confirm this command may mutate a live thread"
-    )]
-    yes: bool,
 }
 
 #[derive(Debug, Args)]
@@ -520,6 +482,12 @@ struct TimelineArgs {
         help = "Maximum bytes per included text field"
     )]
     max_text_bytes: usize,
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        help = "Prepend inherited ancestor events and compactions up to the fork cutoff"
+    )]
+    follow_fork: bool,
 }
 
 pub fn run() -> i32 {
@@ -544,6 +512,9 @@ pub fn run() -> i32 {
 }
 
 fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, Option<bool>)> {
+    let mode = index::ReadMode {
+        no_sync: cli.no_sync,
+    };
     match cli.command {
         Command::Recall(args) => {
             let command = "recall";
@@ -561,7 +532,7 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
                 include,
                 exclude_threads,
             };
-            match index::recall(paths, options) {
+            match index::recall(paths, options, mode) {
                 Ok((record, auto_sync)) => {
                     emit_success_with_health(command, cli.json, record, Some(auto_sync), paths);
                     Ok(0)
@@ -592,7 +563,7 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
         Command::Projects(command) => match command {
             ProjectCommand::List(args) => {
                 let command = "projects list";
-                match index::list_projects(paths, args.limit) {
+                match index::list_projects(paths, args.limit, mode) {
                     Ok((items, auto_sync)) => {
                         emit_success(
                             command,
@@ -607,7 +578,7 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
             }
             ProjectCommand::Recent(args) => {
                 let command = "projects recent";
-                match index::recent_threads_by_project(paths, &args.project, args.limit) {
+                match index::recent_threads_by_project(paths, &args.project, args.limit, mode) {
                     Ok((project, items, auto_sync)) => {
                         emit_success(
                             command,
@@ -633,6 +604,7 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
                     args.limit,
                     args.project.as_deref(),
                     matches!(args.order, SortOrder::Asc),
+                    mode,
                 ) {
                     Ok((items, auto_sync)) => {
                         emit_success(
@@ -663,6 +635,7 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
                     args.project.as_deref(),
                     &exclude_threads,
                     &include,
+                    mode,
                 ) {
                     Ok((items, auto_sync)) => {
                         emit_success_with_health(
@@ -685,7 +658,7 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
             }
             ThreadCommand::Resolve(args) => {
                 let command = "threads resolve";
-                match index::resolve_thread(paths, &args.query) {
+                match index::resolve_thread(paths, &args.query, mode) {
                     Ok((thread, auto_sync)) => {
                         emit_success_with_health(
                             command,
@@ -701,15 +674,41 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
             }
             ThreadCommand::Read(args) => {
                 let command = "threads read";
-                match index::read_thread(paths, &args.thread_id) {
-                    Ok((thread, auto_sync)) => {
-                        emit_success_with_health(
+                match index::read_thread(paths, &args.thread_id, mode) {
+                    Ok((thread, read_meta)) => {
+                        emit_success_with_read_meta(
                             command,
                             cli.json,
                             json!({ "thread": thread }),
-                            Some(auto_sync),
+                            read_meta,
                             paths,
                         );
+                        Ok(0)
+                    }
+                    Err(error) => Err((command.to_string(), error, None)),
+                }
+            }
+            ThreadCommand::Overview(args) => {
+                let command = "threads overview";
+                let options = index::OverviewOptions {
+                    max_turns: args.max_turns,
+                    cursor: args.cursor,
+                    max_text_bytes: args.max_text_bytes,
+                    follow_fork: args.follow_fork,
+                };
+                match index::thread_overview(paths, &args.thread_id, options, mode) {
+                    Ok((overview, read_meta)) => {
+                        emit_success_with_read_meta(command, cli.json, overview, read_meta, paths);
+                        Ok(0)
+                    }
+                    Err(error) => Err((command.to_string(), error, None)),
+                }
+            }
+            ThreadCommand::Branches(args) => {
+                let command = "threads branches";
+                match index::thread_branches(paths, &args.thread_id, mode) {
+                    Ok((branches, read_meta)) => {
+                        emit_success_with_read_meta(command, cli.json, branches, read_meta, paths);
                         Ok(0)
                     }
                     Err(error) => Err((command.to_string(), error, None)),
@@ -724,15 +723,11 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
                     args.window,
                     args.cursor,
                     args.max_text_bytes,
+                    args.follow_fork,
+                    mode,
                 ) {
-                    Ok((timeline, auto_sync)) => {
-                        emit_success_with_health(
-                            command,
-                            cli.json,
-                            timeline,
-                            Some(auto_sync),
-                            paths,
-                        );
+                    Ok((timeline, read_meta)) => {
+                        emit_success_with_read_meta(command, cli.json, timeline, read_meta, paths);
                         Ok(0)
                     }
                     Err(error) => Err((command.to_string(), error, None)),
@@ -742,16 +737,20 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
         Command::Messages(command) => match command {
             MessageCommand::List(args) => {
                 let command = "messages list";
+                let phase = args.phase.map(|p| p.to_string());
                 match index::list_messages(
                     paths,
                     args.limit,
                     args.project.as_deref(),
                     args.thread.as_deref(),
                     args.role.map(|role| role.to_string()),
+                    phase.clone(),
                     matches!(args.order, SortOrder::Asc),
+                    args.follow_fork,
+                    mode,
                 ) {
-                    Ok((items, auto_sync)) => {
-                        emit_success_with_health(
+                    Ok((items, read_meta)) => {
+                        emit_success_with_read_meta(
                             command,
                             cli.json,
                             json!({
@@ -761,8 +760,9 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
                                 "thread": args.thread,
                                 "order": args.order.to_string(),
                                 "role": args.role.map(|role| role.to_string()),
+                                "phase": phase,
                             }),
-                            Some(auto_sync),
+                            read_meta,
                             paths,
                         );
                         Ok(0)
@@ -775,15 +775,18 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
                 let include = parse_include_options(&args.include)?;
                 let exclude_threads =
                     collect_excluded_threads(args.exclude_thread, args.exclude_current)?;
+                let phase = args.phase.map(|p| p.to_string());
                 match index::search_messages(
                     paths,
                     &args.query,
                     args.limit,
                     args.project.as_deref(),
+                    phase.as_deref(),
                     &exclude_threads,
                     &include,
                     args.context_window,
                     args.max_text_bytes,
+                    mode,
                 ) {
                     Ok((items, auto_sync)) => {
                         emit_success_with_health(
@@ -796,6 +799,7 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
                                 "include": args.include,
                                 "excluded_threads": exclude_threads,
                                 "context_window": args.context_window,
+                                "phase": phase,
                             }),
                             Some(auto_sync),
                             paths,
@@ -807,7 +811,7 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
             }
             MessageCommand::Read(args) => {
                 let command = "messages read";
-                match index::read_message(paths, &args.message_id) {
+                match index::read_message(paths, &args.message_id, mode) {
                     Ok((message, auto_sync)) => {
                         emit_success_with_health(
                             command,
@@ -823,7 +827,8 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
             }
             MessageCommand::Context(args) => {
                 let command = "messages context";
-                match index::message_context(paths, &args.message_id, args.before, args.after) {
+                match index::message_context(paths, &args.message_id, args.before, args.after, mode)
+                {
                     Ok((context, auto_sync)) => {
                         emit_success_with_health(
                             command,
@@ -848,13 +853,13 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
         Command::Events(command) => match command {
             EventCommand::Read(args) => {
                 let command = "events read";
-                match index::read_events(paths, &args.thread_id, args.limit) {
-                    Ok((events, auto_sync)) => {
-                        emit_success_with_health(
+                match index::read_events(paths, &args.thread_id, args.limit, mode) {
+                    Ok((events, read_meta)) => {
+                        emit_success_with_read_meta(
                             command,
                             cli.json,
                             json!({ "items": events, "limit": args.limit }),
-                            Some(auto_sync),
+                            read_meta,
                             paths,
                         );
                         Ok(0)
@@ -863,11 +868,10 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
                 }
             }
         },
-        Command::Live(args) => dispatch_live(args, cli.json),
         Command::Index(command) => match command {
             IndexCommand::Stats => {
                 let command = "index stats";
-                match index::stats(paths) {
+                match index::stats(paths, mode) {
                     Ok((stats, auto_sync)) => {
                         emit_success(command, cli.json, stats, Some(auto_sync));
                         Ok(0)
@@ -896,212 +900,6 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
             }
         },
     }
-}
-
-fn dispatch_live(args: LiveArgs, json_mode: bool) -> Result<i32, (String, AppError, Option<bool>)> {
-    let options = live_client_options(&args)?;
-    match args.command {
-        LiveCommand::Threads(command) => match command {
-            LiveThreadCommand::List(args) => {
-                let command = "live threads list";
-                let mut params = Map::new();
-                params.insert("limit".to_string(), json!(args.limit));
-                params.insert("sortDirection".to_string(), json!(args.order.to_string()));
-                if let Some(cursor) = &args.cursor {
-                    params.insert("cursor".to_string(), json!(cursor));
-                }
-                if let Some(cwd) = &args.cwd {
-                    params.insert("cwd".to_string(), json!(cwd));
-                }
-                if let Some(search_term) = &args.search_term {
-                    params.insert("searchTerm".to_string(), json!(search_term));
-                }
-                if args.archived {
-                    params.insert("archived".to_string(), json!(true));
-                }
-                if args.use_state_db_only {
-                    params.insert("useStateDbOnly".to_string(), json!(true));
-                }
-
-                match live::request(&options, "thread/list", Value::Object(params)) {
-                    Ok(result) => {
-                        let items = live_response_field(command, &result, "data")?;
-                        emit_success(
-                            command,
-                            json_mode,
-                            json!({
-                                "backend": "app_server",
-                                "transport": live::TRANSPORT,
-                                "items": items,
-                                "next_cursor": result.get("nextCursor").cloned().unwrap_or(Value::Null),
-                                "backwards_cursor": result.get("backwardsCursor").cloned().unwrap_or(Value::Null),
-                                "limit": args.limit,
-                                "cursor": args.cursor,
-                                "order": args.order.to_string(),
-                                "cwd": args.cwd,
-                                "search_term": args.search_term,
-                                "archived": args.archived,
-                                "use_state_db_only": args.use_state_db_only,
-                            }),
-                            None,
-                        );
-                        Ok(0)
-                    }
-                    Err(error) => Err((command.to_string(), error, None)),
-                }
-            }
-            LiveThreadCommand::Read(args) => {
-                let command = "live threads read";
-                let params = json!({
-                    "threadId": args.thread_id,
-                    "includeTurns": args.include_turns,
-                });
-                match live::request(&options, "thread/read", params) {
-                    Ok(result) => {
-                        let thread = live_response_field(command, &result, "thread")?;
-                        emit_success(
-                            command,
-                            json_mode,
-                            json!({
-                                "backend": "app_server",
-                                "transport": live::TRANSPORT,
-                                "thread": thread,
-                                "include_turns": args.include_turns,
-                            }),
-                            None,
-                        );
-                        Ok(0)
-                    }
-                    Err(error) => Err((command.to_string(), error, None)),
-                }
-            }
-        },
-        LiveCommand::Messages(command) => match command {
-            LiveMessageCommand::Send(args) => {
-                let command = "live messages send";
-                if !args.yes {
-                    return Err((
-                        command.to_string(),
-                        AppError::with_details(
-                            ErrorCode::UsageError,
-                            "live messages send mutates a live thread; rerun with --yes to submit",
-                            json!({ "retry_with": "--yes" }),
-                        ),
-                        None,
-                    ));
-                }
-
-                let thread_id = args.thread;
-                let client_user_message_id = args
-                    .client_user_message_id
-                    .unwrap_or_else(new_client_user_message_id);
-                let params = json!({
-                    "threadId": thread_id,
-                    "clientUserMessageId": client_user_message_id,
-                    "input": [{
-                        "type": "text",
-                        "text": args.text,
-                        "text_elements": [],
-                    }],
-                });
-
-                match live::request(&options, "turn/start", params) {
-                    Ok(result) => {
-                        let turn = live_response_field(command, &result, "turn")?;
-                        let turn_id = live_string_field(command, &turn, "id")?;
-                        emit_success(
-                            command,
-                            json_mode,
-                            json!({
-                                "backend": "app_server",
-                                "transport": live::TRANSPORT,
-                                "thread_id": thread_id,
-                                "turn_id": turn_id,
-                                "client_user_message_id": client_user_message_id,
-                                "submitted": true,
-                                "mode": "detach",
-                                "turn": turn,
-                            }),
-                            None,
-                        );
-                        Ok(0)
-                    }
-                    Err(error) => Err((command.to_string(), error, None)),
-                }
-            }
-        },
-    }
-}
-
-fn live_client_options(
-    args: &LiveArgs,
-) -> Result<live::ClientOptions, (String, AppError, Option<bool>)> {
-    if args.timeout_ms == 0 {
-        return Err((
-            "live".to_string(),
-            AppError::with_details(
-                ErrorCode::UsageError,
-                "--timeout-ms must be greater than 0",
-                json!({ "retry_with": "--timeout-ms 30000" }),
-            ),
-            None,
-        ));
-    }
-    Ok(live::ClientOptions {
-        codex_bin: args.codex_bin.clone(),
-        timeout: Duration::from_millis(args.timeout_ms),
-    })
-}
-
-fn live_response_field(
-    command: &str,
-    result: &Value,
-    field: &str,
-) -> Result<Value, (String, AppError, Option<bool>)> {
-    result.get(field).cloned().ok_or_else(|| {
-        (
-            command.to_string(),
-            AppError::with_details(
-                ErrorCode::LiveFailed,
-                format!("app-server response missing `{field}`"),
-                json!({
-                    "field": field,
-                    "response": result,
-                }),
-            ),
-            None,
-        )
-    })
-}
-
-fn live_string_field(
-    command: &str,
-    result: &Value,
-    field: &str,
-) -> Result<String, (String, AppError, Option<bool>)> {
-    result
-        .get(field)
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| {
-            (
-                command.to_string(),
-                AppError::with_details(
-                    ErrorCode::LiveFailed,
-                    format!("app-server response field `{field}` was missing or not a string"),
-                    json!({
-                        "field": field,
-                        "response": result,
-                    }),
-                ),
-                None,
-            )
-        })
-}
-
-fn new_client_user_message_id() -> String {
-    let timestamp = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
-    format!("codex-threads-{}-{timestamp}", std::process::id())
 }
 
 fn parse_include_options(
@@ -1165,6 +963,34 @@ fn collect_excluded_threads(
         exclude_threads.push(current);
     }
     Ok(exclude_threads)
+}
+
+fn emit_success_with_read_meta<T: Serialize>(
+    command: &str,
+    json_mode: bool,
+    data: T,
+    read_meta: index::ReadMeta,
+    paths: &ResolvedPaths,
+) {
+    if json_mode {
+        let mut meta = Meta::basic(Some(read_meta.auto_sync));
+        if read_meta.direct_read {
+            meta.direct_read = Some(true);
+        }
+        if let Ok(health) = index::index_health(paths) {
+            meta.sync_required = health.sync_required;
+            meta.index_last_sync_at = health.index_last_sync_at;
+            meta.skipped_file_count = health.skipped_file_count;
+            meta.stale_index_possible = Some(health.stale_index_possible);
+        }
+        let envelope = Envelope::success_with_meta(command, data, meta);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&envelope).expect("envelope serialization must succeed")
+        );
+    } else {
+        emit_text_success(command, data);
+    }
 }
 
 fn emit_success_with_health<T: Serialize>(

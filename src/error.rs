@@ -12,7 +12,6 @@ pub enum ErrorCode {
     NotFound,
     Ambiguous,
     SyncFailed,
-    LiveFailed,
     InternalError,
 }
 
@@ -25,7 +24,6 @@ impl ErrorCode {
             Self::NotFound => "not_found",
             Self::Ambiguous => "ambiguous",
             Self::SyncFailed => "sync_failed",
-            Self::LiveFailed => "live_failed",
             Self::InternalError => "internal_error",
         }
     }
@@ -38,7 +36,6 @@ impl ErrorCode {
             Self::NotFound => 5,
             Self::Ambiguous => 6,
             Self::SyncFailed => 7,
-            Self::LiveFailed => 8,
             Self::InternalError => 1,
         }
     }
@@ -103,6 +100,33 @@ impl AppError {
             .and_then(Value::as_str)
             .map(|value| value.contains("database is locked"))
             .unwrap_or(false)
+    }
+
+    pub fn is_readonly_or_permission(&self) -> bool {
+        let check = |s: &str| {
+            let lower = s.to_ascii_lowercase();
+            lower.contains("readonly")
+                || lower.contains("read-only")
+                || lower.contains("permission denied")
+                || lower.contains("operation not permitted")
+                || lower.contains("unable to open database file")
+        };
+        if check(&self.message) {
+            return true;
+        }
+        if let Some(details) = self.details.as_ref() {
+            for key in ["sqlite_error", "os_error"] {
+                if details
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(check)
+                    .unwrap_or(false)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 

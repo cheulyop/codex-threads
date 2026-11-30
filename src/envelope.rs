@@ -15,6 +15,8 @@ pub struct Meta {
     pub skipped_file_count: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale_index_possible: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direct_read: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -43,6 +45,7 @@ impl<T: Serialize> Envelope<T> {
                 index_last_sync_at: None,
                 skipped_file_count: None,
                 stale_index_possible: None,
+                direct_read: None,
             },
             error: None,
         }
@@ -78,6 +81,7 @@ impl Envelope<serde_json::Value> {
                 index_last_sync_at: None,
                 skipped_file_count: None,
                 stale_index_possible: None,
+                direct_read: None,
             },
             error: Some(error.body()),
         }
@@ -93,6 +97,7 @@ impl Meta {
             index_last_sync_at: None,
             skipped_file_count: None,
             stale_index_possible: None,
+            direct_read: None,
         }
     }
 }
