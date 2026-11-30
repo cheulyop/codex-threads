@@ -33,7 +33,7 @@ codex-threads --json threads timeline <thread-ref> [--around <message-id>] [--wi
 codex-threads --json messages list [--project <cwd-or-slug>] [--thread <thread-ref>] [--role user|assistant] [--phase commentary|final_answer] [--follow-fork] [--order asc|desc] [--limit 20]
 codex-threads --json messages read <message-id>
 codex-threads --json messages context <message-id> [--before 2] [--after 2]
-codex-threads --json events read <thread-ref> [--limit 50]
+codex-threads --json events read <thread-ref> [--order asc|desc] [--limit 50]
 codex-threads --json projects list [--limit 50]
 codex-threads --json projects recent --project <cwd-or-slug> [--limit 5]
 codex-threads --json doctor

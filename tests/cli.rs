@@ -2878,3 +2878,97 @@ fn v4_practical_regressions_image_only_turn_repeated_user_and_schema_sync_requir
     assert_eq!(stale_rd["meta"]["sync_required"], true);
     assert_eq!(stale_rd["meta"]["stale_index_possible"], true);
 }
+
+#[test]
+fn modern_tool_summaries_and_events_read_order_desc() {
+    let temp = copied_fixture_home();
+    let tid = "80808080-1111-4111-8111-111111111111";
+
+    write_session(
+        &temp,
+        &format!("sessions/2026/11/29/rollout-2026-11-29T10-00-00-{tid}.jsonl"),
+        &format!(
+            concat!(
+                "{{\"timestamp\":\"2026-11-29T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{tid}\",\"timestamp\":\"2026-11-29T10:00:00Z\",\"cwd\":\"/workspace/tools\",\"cli_version\":\"0.171.0\",\"source\":\"vscode\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-29T10:00:01Z\",\"type\":\"turn_context\",\"payload\":{{\"turn_id\":\"tool-t1\",\"cwd\":\"/workspace/tools\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-29T10:00:02Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"check x300 status\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-29T10:00:03Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call\",\"call_id\":\"fc1\",\"name\":\"shell_command\",\"arguments\":\"{{\\\"command\\\":\\\"ssh x300 status\\\",\\\"cwd\\\":\\\"/workspace/tools\\\"}}\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-29T10:00:04Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"custom_tool_call\",\"call_id\":\"ctc1\",\"name\":\"exec\",\"status\":\"completed\",\"input\":\"await tools.mcp__codex_app__list_threads({{}})\"}}}}\n",
+                "{{\"timestamp\":\"2026-11-29T10:00:05Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"item_completed\",\"turn_id\":\"tool-t1\",\"item\":{{\"type\":\"McpToolCall\",\"id\":\"mcp1\",\"server\":\"codex_app\",\"tool\":\"list_threads\",\"status\":\"completed\",\"duration\":{{\"secs\":1,\"nanos\":250000000}},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"ok threads\"}}],\"isError\":false}}}}}}}}\n",
+                "{{\"timestamp\":\"2026-11-29T10:00:06Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"custom_tool_call_output\",\"call_id\":\"ctc1\",\"output\":[{{\"type\":\"input_text\",\"text\":\"Script completed\"}},{{\"type\":\"input_text\",\"text\":\"[1,2,3]\"}}]}}}}\n",
+                "{{\"timestamp\":\"2026-11-29T10:00:07Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"item_completed\",\"turn_id\":\"tool-t1\",\"item\":{{\"type\":\"CommandExecution\",\"id\":\"cmd1\",\"command\":[\"ssh\",\"cheul-x300\",\"health\"],\"cwd\":\"/workspace/tools\",\"status\":\"failed\",\"exitCode\":2,\"aggregatedOutput\":\"connection refused\"}}}}}}\n"
+            ),
+            tid = tid
+        ),
+    );
+
+    // Direct-read events --order desc before sync returns latest events first
+    let (status, direct_desc, _stderr) = run_json(
+        &temp,
+        &[
+            "--json",
+            "--no-sync",
+            "events",
+            "read",
+            tid,
+            "--order",
+            "desc",
+            "--limit",
+            "2",
+        ],
+    );
+    assert_eq!(status, 0);
+    assert_eq!(direct_desc["meta"]["direct_read"], true);
+    assert_eq!(direct_desc["data"]["order"], "desc");
+    let direct_items = direct_desc["data"]["items"].as_array().unwrap();
+    assert_eq!(direct_items.len(), 2);
+    assert_eq!(direct_items[0]["ordinal"], 8);
+    assert_eq!(direct_items[1]["ordinal"], 7);
+
+    let (status, _sync, _stderr) = run_json(&temp, &["--json", "sync"]);
+    assert_eq!(status, 0);
+
+    // Indexed events --order desc matches direct-read
+    let (status, idx_desc, _stderr) = run_json(
+        &temp,
+        &[
+            "--json", "events", "read", tid, "--order", "desc", "--limit", "2",
+        ],
+    );
+    assert_eq!(status, 0);
+    let idx_items = idx_desc["data"]["items"].as_array().unwrap();
+    assert_eq!(idx_items[0]["ordinal"], 8);
+    assert_eq!(idx_items[1]["ordinal"], 7);
+
+    // Timeline surfaces modern tool calls in events_summary
+    let (status, tl, _stderr) = run_json(&temp, &["--json", "threads", "timeline", tid]);
+    assert_eq!(status, 0);
+    let summary = tl["data"]["events_summary"].as_array().unwrap();
+    assert_eq!(summary.len(), 5);
+    assert_eq!(summary[0]["kind"], "function_call");
+    assert_eq!(summary[0]["command"], "ssh x300 status");
+    assert_eq!(summary[0]["cwd"], "/workspace/tools");
+    assert_eq!(summary[1]["kind"], "custom_tool_call");
+    assert_eq!(summary[1]["name"], "exec");
+    assert!(
+        summary[1]["command"]
+            .as_str()
+            .unwrap()
+            .contains("list_threads")
+    );
+    assert_eq!(summary[2]["kind"], "mcp_tool_call");
+    assert_eq!(summary[2]["name"], "codex_app.list_threads");
+    assert_eq!(summary[2]["duration_ms"], 1250);
+    assert_eq!(summary[2]["output_snippet"], "ok threads");
+    assert_eq!(summary[3]["kind"], "custom_tool_call_output");
+    assert!(
+        summary[3]["output_snippet"]
+            .as_str()
+            .unwrap()
+            .contains("[1,2,3]")
+    );
+    assert_eq!(summary[4]["kind"], "command_execution");
+    assert_eq!(summary[4]["command"], "ssh cheul-x300 health");
+    assert_eq!(summary[4]["exit_code"], 2);
+    assert_eq!(summary[4]["error_classification"], "tool_failed");
+}

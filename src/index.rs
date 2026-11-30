@@ -2243,16 +2243,26 @@ fn indexed_events_for_thread(
     limit: usize,
     cursor: usize,
 ) -> Result<Vec<IndexedEvent>, AppError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT event_id, thread_id, ordinal, timestamp, record_type, payload_type,
-                    file_path, byte_start, byte_len
-             FROM events
-             WHERE thread_id = ?1
-             ORDER BY ordinal
-             LIMIT ?2 OFFSET ?3",
-        )
-        .map_err(sqlite_err)?;
+    indexed_events_for_thread_ordered(conn, thread_id, limit, cursor, true)
+}
+
+fn indexed_events_for_thread_ordered(
+    conn: &Connection,
+    thread_id: &str,
+    limit: usize,
+    cursor: usize,
+    ascending: bool,
+) -> Result<Vec<IndexedEvent>, AppError> {
+    let direction = if ascending { "ASC" } else { "DESC" };
+    let sql = format!(
+        "SELECT event_id, thread_id, ordinal, timestamp, record_type, payload_type,
+                file_path, byte_start, byte_len
+         FROM events
+         WHERE thread_id = ?1
+         ORDER BY ordinal {direction}
+         LIMIT ?2 OFFSET ?3"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
     let rows = stmt
         .query_map(params![thread_id, limit as i64, cursor as i64], |row| {
             Ok(IndexedEvent {
@@ -2301,6 +2311,44 @@ fn tool_summaries_for_thread(
     Ok(summaries)
 }
 
+fn extract_command_field(value: &Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        return (!text.trim().is_empty()).then(|| text.to_string());
+    }
+    if let Some(parts) = value.as_array() {
+        let joined = parts
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" ");
+        return (!joined.trim().is_empty()).then_some(joined);
+    }
+    None
+}
+
+fn extract_tool_output_text(value: &Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        return (!text.is_empty()).then(|| text.to_string());
+    }
+    if let Some(items) = value.as_array() {
+        let joined = items
+            .iter()
+            .filter_map(|item| {
+                item.get("text")
+                    .or_else(|| item.get("input_text"))
+                    .or_else(|| item.get("output_text"))
+                    .and_then(Value::as_str)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return (!joined.is_empty()).then_some(joined);
+    }
+    if let Some(content) = value.get("content") {
+        return extract_tool_output_text(content);
+    }
+    None
+}
+
 fn tool_summary_from_payload(event: &IndexedEvent, payload: &Value) -> Option<ToolCallSummary> {
     let kind = payload
         .get("type")
@@ -2327,14 +2375,15 @@ fn tool_summary_from_payload(event: &IndexedEvent, payload: &Value) -> Option<To
                 kind: "function_call".to_string(),
                 call_id,
                 name,
-                command: parsed_args
-                    .as_ref()
-                    .and_then(|value| value.get("cmd"))
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
+                command: parsed_args.as_ref().and_then(|value| {
+                    value
+                        .get("cmd")
+                        .or_else(|| value.get("command"))
+                        .and_then(extract_command_field)
+                }),
                 cwd: parsed_args
                     .as_ref()
-                    .and_then(|value| value.get("workdir"))
+                    .and_then(|value| value.get("workdir").or_else(|| value.get("cwd")))
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned),
                 status: None,
@@ -2361,10 +2410,189 @@ fn tool_summary_from_payload(event: &IndexedEvent, payload: &Value) -> Option<To
             duration_ms: None,
             output_snippet: payload
                 .get("output")
-                .and_then(Value::as_str)
-                .map(|value| truncate_text(value, 500).0),
+                .and_then(extract_tool_output_text)
+                .map(|value| truncate_text(&value, 500).0),
             error_classification: None,
         }),
+        "custom_tool_call" => {
+            let call_id = payload
+                .get("call_id")
+                .or_else(|| payload.get("id"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let name = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let status = payload
+                .get("status")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let input_str = payload.get("input").and_then(Value::as_str);
+            let parsed_input = input_str.and_then(|v| serde_json::from_str::<Value>(v).ok());
+            let command = parsed_input
+                .as_ref()
+                .and_then(|value| {
+                    value
+                        .get("cmd")
+                        .or_else(|| value.get("command"))
+                        .and_then(extract_command_field)
+                })
+                .or_else(|| {
+                    if matches!(
+                        name.as_deref(),
+                        Some("exec") | Some("shell") | Some("shell_command") | Some("exec_command")
+                    ) {
+                        input_str.map(|v| truncate_text(v.trim(), 500).0)
+                    } else {
+                        None
+                    }
+                });
+            let cwd = parsed_input
+                .as_ref()
+                .and_then(|value| value.get("workdir").or_else(|| value.get("cwd")))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let error_classification = classify_tool_error(None, status.as_deref(), None);
+            Some(ToolCallSummary {
+                event_id: event.event_id.clone(),
+                ordinal: event.ordinal,
+                timestamp: event.timestamp.clone(),
+                kind: "custom_tool_call".to_string(),
+                call_id,
+                name,
+                command,
+                cwd,
+                status,
+                exit_code: None,
+                duration_ms: None,
+                output_snippet: input_str.map(|value| truncate_text(value, 500).0),
+                error_classification,
+            })
+        }
+        "custom_tool_call_output" => {
+            let output = payload
+                .get("output")
+                .and_then(extract_tool_output_text)
+                .map(|value| truncate_text(&value, 500).0);
+            Some(ToolCallSummary {
+                event_id: event.event_id.clone(),
+                ordinal: event.ordinal,
+                timestamp: event.timestamp.clone(),
+                kind: "custom_tool_call_output".to_string(),
+                call_id: payload
+                    .get("call_id")
+                    .or_else(|| payload.get("id"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                name: None,
+                command: None,
+                cwd: None,
+                status: None,
+                exit_code: None,
+                duration_ms: None,
+                output_snippet: output,
+                error_classification: None,
+            })
+        }
+        "item_completed" => {
+            let item = payload.get("item")?;
+            let item_type = item.get("type").and_then(Value::as_str)?;
+            match item_type {
+                "McpToolCall" => {
+                    let server = item.get("server").and_then(Value::as_str);
+                    let tool = item.get("tool").and_then(Value::as_str);
+                    let name = match (server, tool) {
+                        (Some(s), Some(t)) => Some(format!("{s}.{t}")),
+                        (None, Some(t)) => Some(t.to_string()),
+                        (Some(s), None) => Some(s.to_string()),
+                        (None, None) => None,
+                    };
+                    let status = item
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    let is_error = item
+                        .get("result")
+                        .and_then(|r| r.get("isError"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let output = item
+                        .get("result")
+                        .and_then(extract_tool_output_text)
+                        .or_else(|| {
+                            item.get("arguments")
+                                .and_then(|args| serde_json::to_string(args).ok())
+                        })
+                        .map(|value| truncate_text(&value, 500).0);
+                    let error_classification = if is_error {
+                        Some("tool_failed".to_string())
+                    } else {
+                        classify_tool_error(None, status.as_deref(), output.as_deref())
+                    };
+                    Some(ToolCallSummary {
+                        event_id: event.event_id.clone(),
+                        ordinal: event.ordinal,
+                        timestamp: event.timestamp.clone(),
+                        kind: "mcp_tool_call".to_string(),
+                        call_id: item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                        name,
+                        command: None,
+                        cwd: None,
+                        status,
+                        exit_code: None,
+                        duration_ms: duration_ms(item),
+                        output_snippet: output,
+                        error_classification,
+                    })
+                }
+                "CommandExecution" => {
+                    let exit_code = item
+                        .get("exitCode")
+                        .or_else(|| item.get("exit_code"))
+                        .and_then(Value::as_i64);
+                    let status = item
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    let command = item.get("command").and_then(extract_command_field);
+                    let cwd = item
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    let output = item
+                        .get("aggregatedOutput")
+                        .or_else(|| item.get("aggregated_output"))
+                        .or_else(|| item.get("output"))
+                        .and_then(extract_tool_output_text)
+                        .map(|value| truncate_text(&value, 500).0);
+                    let error_classification =
+                        classify_tool_error(exit_code, status.as_deref(), output.as_deref());
+                    Some(ToolCallSummary {
+                        event_id: event.event_id.clone(),
+                        ordinal: event.ordinal,
+                        timestamp: event.timestamp.clone(),
+                        kind: "command_execution".to_string(),
+                        call_id: item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                        name: Some("command_execution".to_string()),
+                        command,
+                        cwd,
+                        status,
+                        exit_code,
+                        duration_ms: duration_ms(item),
+                        output_snippet: output,
+                        error_classification,
+                    })
+                }
+                _ => None,
+            }
+        }
         "exec_command_end" => {
             let exit_code = payload.get("exit_code").and_then(Value::as_i64);
             let status = payload
@@ -2377,15 +2605,7 @@ fn tool_summary_from_payload(event: &IndexedEvent, payload: &Value) -> Option<To
                 .or_else(|| payload.get("stderr"))
                 .and_then(Value::as_str)
                 .map(|value| truncate_text(value, 500).0);
-            let command = payload.get("command").and_then(|value| {
-                value.as_array().map(|parts| {
-                    parts
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-            });
+            let command = payload.get("command").and_then(extract_command_field);
             let error_classification =
                 classify_tool_error(exit_code, status.as_deref(), output.as_deref());
             Some(ToolCallSummary {
@@ -3200,9 +3420,18 @@ pub fn read_events(
     paths: &ResolvedPaths,
     thread_id: &str,
     limit: usize,
+    ascending: bool,
     mode: ReadMode,
 ) -> Result<(Vec<EventRecord>, ReadMeta), AppError> {
     let normalized = normalize_thread_reference(thread_id).unwrap_or_else(|| thread_id.to_string());
+    let direct_slice = |mut events: Vec<IndexedEvent>| -> Vec<IndexedEvent> {
+        events.sort_by_key(|ev| ev.ordinal);
+        if !ascending {
+            events.reverse();
+        }
+        events.truncate(limit);
+        events
+    };
     match prepare_read(paths, mode)? {
         PreparedRead::Sqlite {
             conn,
@@ -3211,12 +3440,13 @@ pub fn read_events(
         } => {
             let resolved_id = resolve_logical_thread_id_from_conn(&conn, &normalized)?
                 .unwrap_or_else(|| normalized.clone());
-            let indexed = indexed_events_for_thread(&conn, &resolved_id, limit, 0)?;
+            let indexed =
+                indexed_events_for_thread_ordered(&conn, &resolved_id, limit, 0, ascending)?;
             let missing_source = indexed.iter().any(|ev| !ev.file_path.exists());
             if indexed.is_empty() || (readonly_fallback && missing_source) {
                 if readonly_fallback {
                     if let Some((parsed, _)) = parse_single_thread_direct(paths, thread_id)? {
-                        let subset = parsed.events.into_iter().take(limit).collect::<Vec<_>>();
+                        let subset = direct_slice(parsed.events);
                         let records = rehydrate_events(subset)?;
                         return Ok((
                             records,
@@ -3244,7 +3474,7 @@ pub fn read_events(
             let Some((parsed, _)) = parse_single_thread_direct(paths, thread_id)? else {
                 return Err(thread_not_found_error(thread_id, &normalized));
             };
-            let subset = parsed.events.into_iter().take(limit).collect::<Vec<_>>();
+            let subset = direct_slice(parsed.events);
             let records = rehydrate_events(subset)?;
             Ok((
                 records,

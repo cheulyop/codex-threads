@@ -412,6 +412,13 @@ struct ReadEventsArgs {
         help = "Maximum number of events to return"
     )]
     limit: usize,
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = SortOrder::Asc,
+        help = "Event ordinal ordering direction"
+    )]
+    order: SortOrder,
 }
 
 #[derive(Debug, Args)]
@@ -853,12 +860,22 @@ fn dispatch(cli: Cli, paths: &ResolvedPaths) -> Result<i32, (String, AppError, O
         Command::Events(command) => match command {
             EventCommand::Read(args) => {
                 let command = "events read";
-                match index::read_events(paths, &args.thread_id, args.limit, mode) {
+                match index::read_events(
+                    paths,
+                    &args.thread_id,
+                    args.limit,
+                    matches!(args.order, SortOrder::Asc),
+                    mode,
+                ) {
                     Ok((events, read_meta)) => {
                         emit_success_with_read_meta(
                             command,
                             cli.json,
-                            json!({ "items": events, "limit": args.limit }),
+                            json!({
+                                "items": events,
+                                "limit": args.limit,
+                                "order": args.order.to_string(),
+                            }),
                             read_meta,
                             paths,
                         );
