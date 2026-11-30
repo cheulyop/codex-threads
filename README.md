@@ -1,12 +1,39 @@
 # codex-threads
 
-`codex-threads` is a local CLI for querying Codex session archives and selected live app-server thread operations with stable JSON, predictable errors, and minimal noise.
+`codex-threads` is a read-only archive retrieval CLI for local Codex session records, with stable JSON, predictable errors, and minimal noise.
 
 It is designed for repeated agent use against local `~/.codex` data, not as a hosted service or GUI.
 
 > **Scope.** This is a personal tool published for convenience. No support is
 > guaranteed, external contributions aren't accepted, and behavior may change
 > between releases.
+>
+> Codex session archives are read-only source data. Creating, resuming, or
+> mutating live sessions is intentionally outside this CLI's scope.
+
+## Responsibility Boundary
+
+`codex-threads` owns archive retrieval and analysis. Codex App and Codex CLI
+own live task state and lifecycle operations.
+
+| Need | Owning surface |
+| --- | --- |
+| Find a prior task by topic, phrase, project, or timestamp | `codex-threads` |
+| Inspect persisted messages, neighboring context, tool calls, or timelines | `codex-threads` |
+| Check current task status or recent runtime progress in Codex App | Codex App native tools |
+| Create, continue, fork, hand off, pin, rename, or archive an App task | Codex App native tools |
+| Resume, fork, or archive a task from a terminal | Codex CLI |
+
+`threads list` and `threads read` operate on records in the local archive
+index. They do not report live App runtime state. A task under
+`~/.codex/sessions` may still be running, but the persisted record alone does
+not establish its current status.
+
+A discovered thread UUID can be passed to the owning Codex surface when the
+user separately requests a lifecycle action. This CLI does not call App
+management tools, connect to `codex app-server`, or suggest native task
+actions. Its `suggested_next_commands` values are limited to further read-only
+`codex-threads` investigation.
 
 ## What It Does
 
@@ -18,9 +45,12 @@ It is designed for repeated agent use against local `~/.codex` data, not as a ho
 - Adds project-scoped "recent threads" and message-context reads for faster recall
 - Adds rich search includes, URI normalization, current-thread exclusion, and
   turn/tool-call timeline reads for agent workflows
-- Adds read-only `live threads list/read` commands backed by `codex app-server`
-- Adds guarded `live messages send --detach` submission through `codex app-server`
-- Supports exact reads by stable ids after discovery/search
+- Adds `threads overview` for concise turn-by-turn summaries (user prompt, final answer, commentary counts, compaction markers, referenced paths, `forked_children`, and `--follow-fork` ancestor stitching)
+- Adds `threads branches` to inspect paginated rewind/edit segment chains, abandoned branches, and forked children
+- Reconstructs paginated Codex archives (`<thread_id>_<segment_id>.jsonl`) via `session_meta.history_base` byte offsets, detects side chats (`is_side_chat`) while filtering `Side conversation boundary.` boilerplate, tracks `forked_from_id` lineage, indexes modern `response_item` user/annotation messages and assistant `phase` (`commentary` / `final_answer`), and records `compacted` window boundaries
+- Supports `--follow-fork` on `threads overview`, `threads timeline`, and `messages list --thread` to recursively stitch inherited ancestor turns up to the fork byte cutoff without duplicating ancestor content in search indexes
+- Supports `--no-sync` and automatic read-only / direct-archive fallback for exact thread commands when the index directory is read-only or not yet synced
+- Supports exact reads by stable ids within the current index schema version (schema upgrades/rebuilds may renumber message ordinals when parser coverage expands)
 - Keeps machine-readable output stable with `--json`
 
 ## Install
@@ -79,16 +109,15 @@ codex-threads --json threads search "build a CLI" --limit 20 --include thread,ev
 codex-threads --json threads search "refactor index" --project /Users/me/Projects/sweatshop
 codex-threads --json threads resolve "tweet idea"
 codex-threads --json threads read <thread-id-or-codex-uri>
+codex-threads --json threads overview <thread-id-or-codex-uri> --max-turns 50 --follow-fork
+codex-threads --json threads branches <thread-id-or-codex-uri>
 codex-threads --json threads timeline <thread-id-or-codex-uri> --around <message-id> --window 3
 codex-threads --json messages list --project /Users/me/Projects/sweatshop --role user --order asc --limit 1
-codex-threads --json messages list --thread <thread-id-or-codex-uri> --order asc --limit 200
+codex-threads --json messages list --thread <thread-id-or-codex-uri> --phase final_answer --order asc --limit 200
 codex-threads --json messages search "archive format" --project /Users/me/Projects/sweatshop --limit 20 --include thread,context,text
 codex-threads --json messages read <message-id>
 codex-threads --json messages context <message-id> --before 2 --after 2
 codex-threads --json events read <thread-id> --limit 50
-codex-threads --json live threads list --limit 5
-codex-threads --json live threads read <thread-id> --include-turns
-codex-threads --json live messages send --thread <thread-id> --text "Continue" --yes
 codex-threads --json index stats
 codex-threads --json debug paths
 ```
@@ -115,10 +144,6 @@ codex-threads --json debug paths
 - Ambiguous and not-found errors include agent-actionable details such as `candidate_ids`, `retry_with`, `normalized_input`, and `suggested_next_commands` where applicable
 - `doctor` is intentionally read-only: it reports archive discovery, index state, and whether a sync is needed without mutating the derived index
 - `doctor` also exposes live `sync.progress` when a long-running rebuild is in flight, so you can poll one command instead of guessing whether the indexer is still moving
-- `live` commands spawn `codex app-server --stdio`, perform the app-server JSON-RPC initialize handshake, and call app-server APIs without reading or writing the archive index
-- `live threads list/read` are read-only
-- `live messages send` calls app-server `turn/start`, requires `--yes`, and currently returns immediately in detach mode after app-server accepts the turn
-- Creating threads, delegation helpers, steering, and `--wait` streaming are not implemented in this archive CLI yet
 
 ## Agent-First Recall
 
